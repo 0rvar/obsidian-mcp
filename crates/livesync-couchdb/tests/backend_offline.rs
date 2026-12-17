@@ -159,3 +159,59 @@ async fn conflicts_and_refused_credentials_are_classified() {
     assert!(CouchDbBackend::is_unauthorized(&http(403)));
     assert!(!CouchDbBackend::is_unauthorized(&http(404)));
 }
+
+#[tokio::test]
+async fn ids_are_listed_by_range_without_bodies() {
+    let rows = serde_json::json!({"total_rows":9,"offset":2,"rows":[
+        {"id":"f:01","key":"f:01","value":{"rev":"1-a"}},
+        {"id":"f:02","key":"f:02","value":{"rev":"4-b"}}
+    ]});
+    let (url, handle) = server(vec![("200 OK", rows.to_string())]);
+    let backend = CouchDbBackend::new(&url, "vault", "user", "password")
+        .await
+        .unwrap();
+    let ids = backend
+        .list_document_ids(Some("f:"), Some("f:\u{fff0}"), 5)
+        .await
+        .unwrap();
+    assert_eq!(ids, ["f:01", "f:02"]);
+    let requests = handle.join().unwrap();
+    assert!(
+        requests[0].starts_with(
+            "GET /vault/_all_docs?limit=5&startkey=%22f%3A%22&endkey=%22f%3A%EF%BF%B0%22 "
+        ),
+        "{}",
+        requests[0]
+    );
+    assert!(!requests[0].contains("include_docs"));
+}
+
+#[tokio::test]
+async fn a_write_returns_the_new_revision() {
+    let (url, handle) = server(vec![
+        (
+            "201 Created",
+            r#"{"ok":true,"id":"a","rev":"3-abc"}"#.into(),
+        ),
+        ("201 Created", String::new()),
+    ]);
+    let backend = CouchDbBackend::new(&url, "vault", "user", "password")
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .put_document_rev("a", Some("2-old"), serde_json::json!({}))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("3-abc")
+    );
+    assert_eq!(
+        backend
+            .put_document_rev("a", None, serde_json::json!({}))
+            .await
+            .unwrap(),
+        None
+    );
+    handle.join().unwrap();
+}

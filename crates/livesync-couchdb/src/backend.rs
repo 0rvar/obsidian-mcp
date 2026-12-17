@@ -289,8 +289,17 @@ impl SyncBackend for CouchDbBackend {
         &self,
         doc_id: &str,
         rev: Option<&str>,
-        mut doc: serde_json::Value,
+        doc: serde_json::Value,
     ) -> Result<(), Self::Error> {
+        self.put_document_rev(doc_id, rev, doc).await.map(drop)
+    }
+
+    async fn put_document_rev(
+        &self,
+        doc_id: &str,
+        rev: Option<&str>,
+        mut doc: serde_json::Value,
+    ) -> Result<Option<String>, Self::Error> {
         if let Some(rev) = rev {
             doc["_rev"] = serde_json::json!(rev);
         }
@@ -311,7 +320,41 @@ impl SyncBackend for CouchDbBackend {
             return Err(CouchDbError::Http { status, body });
         }
 
-        Ok(())
+        let body = response.text().await?;
+        Ok(serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|written| written["rev"].as_str().map(str::to_owned)))
+    }
+
+    async fn list_document_ids(
+        &self,
+        start: Option<&str>,
+        end: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, Self::Error> {
+        // _all_docs sorts IDs by raw code point, so a key range is an ID range.
+        let mut url = format!("{}/_all_docs?limit={limit}", self.db_url());
+        for (name, key) in [("startkey", start), ("endkey", end)] {
+            if let Some(key) = key {
+                let key = serde_json::to_string(key)?;
+                url.push_str(&format!("&{name}={}", urlencoding::encode(&key)));
+            }
+        }
+        let response = self
+            .client
+            .get(&url)
+            .header("Authorization", &self.auth_header)
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(CouchDbError::Http {
+                status: response.status().as_u16(),
+                body: response.text().await.unwrap_or_default(),
+            });
+        }
+        let rows: ViewResponse = response.json().await?;
+        Ok(rows.rows.into_iter().map(|row| row.id).collect())
     }
 
     async fn get_document_rev(&self, doc_id: &str) -> Result<Option<String>, Self::Error> {

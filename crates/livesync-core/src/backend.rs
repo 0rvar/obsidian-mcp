@@ -53,6 +53,27 @@ pub trait SyncBackend: Send + Sync {
         doc: serde_json::Value,
     ) -> Result<(), Self::Error>;
 
+    /// Create or update a document and return its new revision, when the
+    /// backend reports one.
+    async fn put_document_rev(
+        &self,
+        doc_id: &str,
+        rev: Option<&str>,
+        doc: serde_json::Value,
+    ) -> Result<Option<String>, Self::Error> {
+        self.put_document(doc_id, rev, doc).await.map(|()| None)
+    }
+
+    /// IDs of the documents whose ID lies between `start` and `end`
+    /// (inclusive; `None` is unbounded), in code point order, at most
+    /// `limit` of them. Deleted documents are not listed.
+    async fn list_document_ids(
+        &self,
+        start: Option<&str>,
+        end: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, Self::Error>;
+
     /// Get document revision for optimistic locking.
     /// Returns None if the document doesn't exist.
     async fn get_document_rev(&self, doc_id: &str) -> Result<Option<String>, Self::Error>;

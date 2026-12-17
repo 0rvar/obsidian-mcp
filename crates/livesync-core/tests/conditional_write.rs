@@ -80,6 +80,25 @@ impl SyncBackend for Backend {
     async fn delete_document(&self, _: &str) -> Result<Option<String>, Error> {
         unreachable!()
     }
+    async fn list_document_ids(
+        &self,
+        start: Option<&str>,
+        end: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, Error> {
+        let s = self.0.lock().unwrap();
+        let mut ids: Vec<String> = s
+            .docs
+            .keys()
+            .filter(|id| {
+                start.is_none_or(|k| id.as_str() >= k) && end.is_none_or(|k| id.as_str() <= k)
+            })
+            .cloned()
+            .collect();
+        ids.sort();
+        ids.truncate(limit);
+        Ok(ids)
+    }
     async fn changes(
         &self,
         _: &str,

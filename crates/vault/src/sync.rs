@@ -63,6 +63,7 @@ pub(crate) async fn run<B: SyncBackend + 'static>(shared: Arc<Shared<B>>) {
         } else {
             RETRY_POLL
         };
+        let feed_epoch = shared.read().epoch();
         let page = match shared
             .client
             .backend()
@@ -90,7 +91,7 @@ pub(crate) async fn run<B: SyncBackend + 'static>(shared: Arc<Shared<B>>) {
             Ok(()) => {
                 let mut mirror = shared.write();
                 for id in &removed {
-                    mirror.remove_id(id);
+                    mirror.remove_fetched(id, feed_epoch);
                 }
                 drop(mirror);
                 since = page.last_seq;
@@ -119,6 +120,7 @@ async fn refresh<B: SyncBackend>(
     retries: &mut HashMap<String, u32>,
 ) -> Result<(), BoxError> {
     for batch in ids.chunks(shared.options.load_batch.max(1)) {
+        let fetched_at = shared.read().epoch();
         let mut docs = shared.client.backend().bulk_get_documents(batch).await?;
         let mut present = Vec::new();
         let mut gone = Vec::new();
@@ -136,17 +138,17 @@ async fn refresh<B: SyncBackend>(
         let mut mirror = shared.write();
         for id in gone {
             retries.remove(&id);
-            mirror.remove_id(&id);
+            mirror.remove_fetched(&id, fetched_at);
         }
         for ((id, _), result) in present.into_iter().zip(decoded) {
             match result {
                 Ok(Some(doc)) => {
                     retries.remove(&id);
-                    mirror.apply(doc);
+                    mirror.apply(doc, fetched_at);
                 }
                 Ok(None) => {
                     retries.remove(&id);
-                    mirror.remove_id(&id);
+                    mirror.remove_fetched(&id, fetched_at);
                 }
                 Err(error) => {
                     let attempts = retries.entry(id.clone()).or_insert(0);
@@ -164,24 +166,45 @@ async fn refresh<B: SyncBackend>(
     Ok(())
 }
 
+/// IDs listed per request while enumerating the database.
+const ID_PAGE: usize = 1000;
+
+/// The IDs of every document that could be a note, without their bodies.
+/// Chunk IDs (`h:…`) are skipped by range, internal ones by prefix.
+pub(crate) async fn note_ids<B: SyncBackend>(backend: &B) -> Result<Vec<String>, B::Error> {
+    let mut ids = Vec::new();
+    for (start, end) in [(None, Some("h:")), (Some("h:\u{fff0}"), None)] {
+        let mut from: Option<String> = start.map(str::to_owned);
+        loop {
+            let page = backend
+                .list_document_ids(from.as_deref(), end, ID_PAGE)
+                .await?;
+            let full = page.len() == ID_PAGE;
+            // The next page starts at the first ID after the last one.
+            from = page.last().map(|last| format!("{last}\0"));
+            ids.extend(page.into_iter().filter(|id| is_note_id(id)));
+            if !full {
+                break;
+            }
+        }
+    }
+    Ok(ids)
+}
+
 /// Loads every note into a fresh mirror and returns the feed sequence to
 /// follow from. The sequence is taken first, so a change made during the
-/// load is applied again by the feed rather than missed.
+/// load is applied again by the feed rather than missed. Bodies are fetched
+/// in batches of `load_batch` documents, `load_concurrency` at a time.
 async fn initial_load<B: SyncBackend>(shared: &Shared<B>) -> Result<String, BoxError> {
     let started = Instant::now();
     let backend = shared.client.backend();
     let since = backend.changes("now", None, None).await?.last_seq;
-    let docs = backend.list_note_documents().await?;
-    let total = docs.len();
+    let ids = note_ids(backend).await?;
+    let total = ids.len();
     info!(documents = total, "loading vault notes");
     let size = shared.options.load_batch.max(1);
-    let mut rest = docs.into_iter();
-    let batches = std::iter::from_fn(move || {
-        let batch: Vec<_> = rest.by_ref().take(size).collect();
-        (!batch.is_empty()).then_some(batch)
-    });
-    let mut results = stream::iter(batches)
-        .map(|batch| async move { decode_batch(shared, &batch).await })
+    let mut results = stream::iter(ids.chunks(size).map(<[String]>::to_vec))
+        .map(|batch| async move { load_batch(shared, &batch).await })
         .buffer_unordered(shared.options.load_concurrency.max(1));
     let mut mirror = Mirror::default();
     let (mut done, mut failed) = (0, 0);
@@ -191,7 +214,9 @@ async fn initial_load<B: SyncBackend>(shared: &Shared<B>) -> Result<String, BoxE
         done += batch.len();
         for result in batch {
             match result {
-                Ok(Some(doc)) => mirror.apply(doc),
+                Ok(Some(doc)) => {
+                    mirror.apply(doc, 0);
+                }
                 Ok(None) => {}
                 Err(error) => {
                     failed += 1;
@@ -217,24 +242,31 @@ async fn initial_load<B: SyncBackend>(shared: &Shared<B>) -> Result<String, BoxE
     Ok(since)
 }
 
-async fn decode_batch<B: SyncBackend>(
+/// Fetches and decodes one batch of documents by ID, retrying a failed
+/// request a few times.
+async fn load_batch<B: SyncBackend>(
     shared: &Shared<B>,
-    batch: &[serde_json::Value],
+    ids: &[String],
 ) -> Result<Vec<livesync_core::Result<Option<NoteDocument>>>, BoxError> {
     let mut attempt = 1;
     loop {
-        match shared
-            .client
-            .decode_note_documents(batch, &is_note_path)
-            .await
-        {
+        let fetched = async {
+            let docs = shared.client.backend().bulk_get_documents(ids).await?;
+            let bodies: Vec<_> = ids.iter().filter_map(|id| docs.get(id).cloned()).collect();
+            let decoded = shared
+                .client
+                .decode_note_documents(&bodies, &is_note_path)
+                .await?;
+            Ok::<_, BoxError>(decoded)
+        };
+        match fetched.await {
             Ok(decoded) => return Ok(decoded),
             Err(error) if attempt < BATCH_ATTEMPTS => {
                 debug!(%error, attempt, "vault batch failed; retrying");
                 tokio::time::sleep(BACKOFF_START * attempt).await;
                 attempt += 1;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         }
     }
 }

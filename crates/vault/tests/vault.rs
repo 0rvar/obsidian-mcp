@@ -657,3 +657,98 @@ fn secrets_stay_out_of_debug_output_and_error_messages() {
     .to_string()
     .contains("Read it again"));
 }
+
+#[tokio::test]
+async fn a_wrong_or_missing_passphrase_is_rejected_whatever_the_settings_say() {
+    let (backend, client) = seeded(Some(PASS)).await;
+    // Chunks and other documents come first in the feed; the check must not
+    // depend on which documents it happens to see.
+    for i in 0..40 {
+        client
+            .put_note(&format!("Bulk/{i}.md"), &format!("note {i}\n"))
+            .await
+            .unwrap();
+    }
+    for encrypt in [Some(true), None] {
+        backend.set_encrypt_setting(encrypt);
+        for passphrase in [Some("wrong"), None] {
+            assert_eq!(
+                Vault::start(backend.clone(), passphrase, options())
+                    .await
+                    .err(),
+                Some(VaultError::CredentialsRejected),
+                "{encrypt:?} {passphrase:?}"
+            );
+        }
+        let vault = start(&backend, Some(PASS)).await;
+        assert_eq!(vault.note_count(), 45);
+    }
+}
+
+#[tokio::test]
+async fn an_encrypted_vault_without_notes_accepts_any_passphrase() {
+    let backend = MemoryBackend::encrypted();
+    let vault = start(&backend, Some("anything")).await;
+    assert_eq!(vault.note_count(), 0);
+    // Without the encrypt setting and without notes, nothing marks it encrypted.
+    backend.set_encrypt_setting(None);
+    assert!(Vault::start(backend.clone(), None, options()).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_first_load_lists_ids_and_fetches_bodies_in_batches() {
+    let backend = MemoryBackend::plaintext();
+    let client = outside(&backend, None).await;
+    // More notes than one page of IDs, and a chunked note.
+    for i in 0..1050 {
+        client
+            .put_note(&format!("N/{i:04}.md"), &format!("note {i}\n"))
+            .await
+            .unwrap();
+    }
+    let long = "a line of a long note\n".repeat(400);
+    client
+        .put_note_with_chunk_size("Long.md", &long, 1000)
+        .await
+        .unwrap();
+    assert!(
+        backend.document(&client.doc_id("Long.md")).unwrap()["children"]
+            .as_array()
+            .is_some_and(|c| c.len() > 1)
+    );
+    let vault = start(&backend, None).await;
+    assert_eq!(vault.note_count(), 1051);
+    assert_eq!(
+        vault.read("Long.md", None, Some(1)).await.unwrap().version,
+        version(&long)
+    );
+    let (id_listings, body_listings) = backend.listings();
+    assert_eq!(body_listings, 0);
+    assert!(id_listings >= 3, "{id_listings}");
+}
+
+#[tokio::test]
+async fn the_feed_never_puts_an_older_revision_over_a_local_write() {
+    let (backend, _) = seeded(None).await;
+    let vault = start(&backend, None).await;
+    let id = outside(&backend, None).await.doc_id("Work/B/c.md");
+    let old = backend.document(&id).unwrap();
+    let v = vault.read("Work/B/c.md", None, None).await.unwrap().version;
+    let edited = vault
+        .edit("Work/B/c.md", &v, &[edit("gamma", "GAMMA")])
+        .await
+        .unwrap();
+    // The feed now fetches the document as it was before the edit.
+    backend.replace_document(&id, old);
+    backend.redeliver(&id);
+    backend.redeliver(&id);
+    let marker = outside(&backend, None).await;
+    marker.put_note("Marker.md", "m").await.unwrap();
+    eventually("the marker", async || {
+        vault.read("Marker.md", None, None).await.is_ok()
+    })
+    .await;
+    let now = vault.read("Work/B/c.md", None, None).await.unwrap();
+    assert_eq!(now.version, edited.version);
+    assert_eq!(now.content, "GAMMA");
+}

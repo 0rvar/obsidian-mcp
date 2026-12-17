@@ -37,6 +37,8 @@ struct State {
     unauthorized: bool,
     feed_paused: bool,
     writes: usize,
+    id_listings: usize,
+    bodies_listed: usize,
 }
 
 /// A shared in-memory database; clones see the same documents.
@@ -80,6 +82,15 @@ impl MemoryBackend {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Sets the `encrypt` flag of the remote settings; `None` leaves it out,
+    /// as older LiveSync versions do.
+    pub fn set_encrypt_setting(&self, encrypt: Option<bool>) {
+        if let Some(settings) = self.state().settings.as_mut() {
+            settings.tweak_values.encrypt = encrypt;
+            settings.tweak_values.use_path_obfuscation = encrypt;
+        }
+    }
+
     /// Makes every request fail as if the server were down.
     pub fn set_unavailable(&self, down: bool) {
         self.state().unavailable = down;
@@ -99,6 +110,18 @@ impl MemoryBackend {
     /// Successful document writes so far.
     pub fn writes(&self) -> usize {
         self.state().writes
+    }
+
+    /// Calls to `list_document_ids` and to `list_note_documents` (which
+    /// returns every note with its body) so far.
+    pub fn listings(&self) -> (usize, usize) {
+        let state = self.state();
+        (state.id_listings, state.bodies_listed)
+    }
+
+    /// Replaces a stored document as it is, keeping the revision it carries.
+    pub fn replace_document(&self, id: &str, doc: Value) {
+        self.state().docs.insert(id.into(), doc);
     }
 
     pub fn document(&self, id: &str) -> Option<Value> {
@@ -131,15 +154,26 @@ impl MemoryBackend {
         self.notify.notify_waiters();
     }
 
-    fn store(state: &mut State, id: &str, mut doc: Value) {
+    /// Stores `doc` under a new revision, one generation past the current
+    /// one as in CouchDB, and returns that revision.
+    fn store(state: &mut State, id: &str, mut doc: Value) -> String {
+        let generation = state
+            .docs
+            .get(id)
+            .and_then(|d| d["_rev"].as_str())
+            .and_then(|r| r.split_once('-'))
+            .and_then(|(n, _)| n.parse::<u64>().ok())
+            .unwrap_or(0);
         state.revs += 1;
         state.seq += 1;
+        let rev = format!("{}-{:08}", generation + 1, state.revs);
         doc["_id"] = id.into();
-        doc["_rev"] = format!("{}-mem", state.revs).into();
+        doc["_rev"] = rev.clone().into();
         let seq = state.seq;
         state.changes.insert(id.into(), (seq, false));
         state.docs.insert(id.into(), doc);
         state.writes += 1;
+        rev
     }
 
     fn check(state: &State) -> Result<(), MemoryError> {
@@ -200,8 +234,9 @@ impl SyncBackend for MemoryBackend {
     }
 
     async fn list_note_documents(&self) -> Result<Vec<Value>, MemoryError> {
-        let state = self.state();
+        let mut state = self.state();
         Self::check(&state)?;
+        state.bodies_listed += 1;
         Ok(state
             .docs
             .values()
@@ -237,16 +272,46 @@ impl SyncBackend for MemoryBackend {
         rev: Option<&str>,
         doc: Value,
     ) -> Result<(), MemoryError> {
+        self.put_document_rev(id, rev, doc).await.map(drop)
+    }
+
+    async fn put_document_rev(
+        &self,
+        id: &str,
+        rev: Option<&str>,
+        doc: Value,
+    ) -> Result<Option<String>, MemoryError> {
         let mut state = self.state();
         Self::check(&state)?;
         let current = state.docs.get(id).and_then(|d| d["_rev"].as_str());
         if current != rev {
             return Err(MemoryError::Conflict);
         }
-        Self::store(&mut state, id, doc);
+        let written = Self::store(&mut state, id, doc);
         drop(state);
         self.notify.notify_waiters();
-        Ok(())
+        Ok(Some(written))
+    }
+
+    async fn list_document_ids(
+        &self,
+        start: Option<&str>,
+        end: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, MemoryError> {
+        let mut state = self.state();
+        Self::check(&state)?;
+        state.id_listings += 1;
+        let mut ids: Vec<String> = state
+            .docs
+            .keys()
+            .filter(|id| start.is_none_or(|k| id.as_str() >= k))
+            .filter(|id| end.is_none_or(|k| id.as_str() <= k))
+            .cloned()
+            .collect();
+        ids.sort();
+        ids.truncate(limit);
+        Ok(ids)
     }
 
     async fn get_document_rev(&self, id: &str) -> Result<Option<String>, MemoryError> {

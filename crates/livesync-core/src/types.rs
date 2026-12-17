@@ -228,6 +228,8 @@ pub struct ChangesPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteDocument {
     pub id: String,
+    /// The document revision this was decoded from.
+    pub rev: Option<String>,
     pub path: String,
     pub mtime: i64,
     /// LiveSync's soft-delete flag; such a note has no content.

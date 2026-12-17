@@ -217,12 +217,25 @@ pub(crate) fn client_error<B: SyncBackend>(error: &LiveSyncError) -> VaultError 
     VaultError::Unavailable
 }
 
-/// How many documents the passphrase check looks at for something
-/// encrypted to try it on.
-const PASSPHRASE_SAMPLE: usize = 25;
+/// How many encrypted note documents the passphrase is tried on.
+const PASSPHRASE_PROBE: usize = 5;
+/// The ID range of notes stored with path obfuscation: `f:` and a hash.
+const OBFUSCATED_START: &str = "f:";
+const OBFUSCATED_END: &str = "f:\u{fff0}";
 
-/// A client for `backend` once the remote settings accept the passphrase
-/// and, for an encrypted vault, the passphrase decrypts a stored document.
+/// A client for `backend` once the credentials are proven to fit the vault:
+///
+/// - the username and password open the database (else
+///   [`VaultError::CredentialsRejected`] for a refusal, and
+///   [`VaultError::Unavailable`] for anything else);
+/// - a passphrase is given exactly when the vault's settings say it is
+///   encrypted, and when the settings don't say, exactly when the database
+///   holds obfuscated notes;
+/// - with a passphrase, it decrypts at least one of the first obfuscated
+///   note documents. A vault with no obfuscated notes at all has nothing to
+///   prove the passphrase against and is accepted, with a warning: notes
+///   written through it are encrypted with that passphrase, and Obsidian
+///   reports them as undecryptable if it was wrong.
 async fn open_client<B: SyncBackend>(
     backend: B,
     passphrase: Option<&str>,
@@ -231,11 +244,24 @@ async fn open_client<B: SyncBackend>(
         .get_remote_settings()
         .await
         .map_err(|e| backend_error::<B>(&e))?;
-    let encrypted = settings
-        .tweak_values
-        .encrypt
-        .unwrap_or(passphrase.is_some());
-    if encrypted != passphrase.is_some() || passphrase == Some("") {
+    if passphrase == Some("") {
+        return Err(VaultError::CredentialsRejected);
+    }
+    if let Some(encrypted) = settings.tweak_values.encrypt {
+        if encrypted != passphrase.is_some() {
+            return Err(VaultError::CredentialsRejected);
+        }
+    }
+    let probe = backend
+        .list_document_ids(
+            Some(OBFUSCATED_START),
+            Some(OBFUSCATED_END),
+            PASSPHRASE_PROBE,
+        )
+        .await
+        .map_err(|e| backend_error::<B>(&e))?;
+    if passphrase.is_none() && !probe.is_empty() {
+        tracing::warn!("the vault holds encrypted notes but no passphrase was given");
         return Err(VaultError::CredentialsRejected);
     }
     let client =
@@ -244,29 +270,22 @@ async fn open_client<B: SyncBackend>(
             VaultError::Unavailable
         })?;
     if passphrase.is_some() {
-        let backend = client.backend();
-        let page = backend
-            .changes("0", None, Some(PASSPHRASE_SAMPLE))
+        let docs = client
+            .backend()
+            .bulk_get_documents(&probe)
             .await
             .map_err(|e| backend_error::<B>(&e))?;
-        let ids: Vec<String> = page
-            .results
-            .into_iter()
-            .filter(|c| !c.deleted && !c.id.starts_with('_'))
-            .map(|c| c.id)
+        let verdicts: Vec<bool> = probe
+            .iter()
+            .filter_map(|id| docs.get(id))
+            .filter_map(|doc| client.check_passphrase(doc))
             .collect();
-        if !ids.is_empty() {
-            let docs = backend
-                .bulk_get_documents(&ids)
-                .await
-                .map_err(|e| backend_error::<B>(&e))?;
-            let verdict = ids
-                .iter()
-                .filter_map(|id| docs.get(id))
-                .find_map(|doc| client.check_passphrase(doc));
-            if verdict == Some(false) {
-                return Err(VaultError::CredentialsRejected);
-            }
+        if verdicts.is_empty() {
+            tracing::warn!(
+                "the vault has no encrypted notes to check the passphrase against; accepting it"
+            );
+        } else if !verdicts.contains(&true) {
+            return Err(VaultError::CredentialsRejected);
         }
     }
     Ok(client)

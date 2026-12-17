@@ -497,11 +497,15 @@ impl<B: SyncBackend + 'static> Vault<B> {
         condition: WriteCondition<'_>,
     ) -> std::result::Result<(), WriteFailure> {
         let client = &self.shared.client;
-        match client.put_note_conditional(path, content, condition).await {
-            Ok(()) => {
+        match client
+            .put_note_conditional_rev(path, content, condition)
+            .await
+        {
+            Ok(rev) => {
                 self.shared.write().upsert(
                     path.into(),
                     client.doc_id(path),
+                    rev,
                     content.into(),
                     now_ms(),
                 );
@@ -522,16 +526,17 @@ impl<B: SyncBackend + 'static> Vault<B> {
     async fn current(&self, path: &str) -> Result<Current> {
         let client = &self.shared.client;
         let id = client.doc_id(path);
+        let fetched_at = self.shared.read().epoch();
         let doc = match client.backend().get_document(&id).await {
             Ok(doc) => doc,
             Err(error) if B::is_not_found(&error) => {
-                self.shared.write().remove_id(&id);
+                self.shared.write().remove_fetched(&id, fetched_at);
                 return Ok(Current::Missing);
             }
             Err(error) => return Err(backend_error::<B>(&error)),
         };
         if doc.get("deleted").and_then(|v| v.as_bool()) == Some(true) {
-            self.shared.write().remove_id(&id);
+            self.shared.write().remove_fetched(&id, fetched_at);
             return Ok(Current::SoftDeleted);
         }
         let decoded = client
@@ -546,7 +551,7 @@ impl<B: SyncBackend + 'static> Vault<B> {
                     },
                     _ => Current::SoftDeleted,
                 };
-                self.shared.write().apply(note);
+                self.shared.write().apply(note, fetched_at);
                 Ok(state)
             }
             Some(Ok(None)) => Ok(Current::Missing),

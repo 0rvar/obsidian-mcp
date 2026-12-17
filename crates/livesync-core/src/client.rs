@@ -253,6 +253,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 };
                 if !p.decode {
                     return Ok(Some(NoteDocument {
+                        rev: p.note.rev,
                         id: p.note.id,
                         path: p.path,
                         mtime: p.mtime,
@@ -281,6 +282,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                     combined
                 };
                 Ok(Some(NoteDocument {
+                    rev: p.note.rev,
                     id: p.note.id,
                     path: p.path,
                     mtime: p.mtime,
@@ -544,6 +546,19 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         content: &str,
         condition: WriteCondition<'_>,
     ) -> Result<()> {
+        self.put_note_conditional_rev(path, content, condition)
+            .await
+            .map(drop)
+    }
+
+    /// [`Self::put_note_conditional`], returning the note document's new
+    /// revision when the backend reports it.
+    pub async fn put_note_conditional_rev(
+        &self,
+        path: &str,
+        content: &str,
+        condition: WriteCondition<'_>,
+    ) -> Result<Option<String>> {
         let doc_id = self.compute_doc_id(path);
 
         let now = chrono::Utc::now().timestamp_millis();
@@ -715,9 +730,9 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             }
 
             self.backend
-                .put_document(&doc_id, existing_rev.as_deref(), note)
+                .put_document_rev(&doc_id, existing_rev.as_deref(), note)
                 .await
-                .map_err(|e| LiveSyncError::Backend(Box::new(e)))?;
+                .map_err(|e| LiveSyncError::Backend(Box::new(e)))
         } else {
             // Single chunk - encode content inline
             let data = self.encode_content(content)?;
@@ -746,12 +761,10 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             }
 
             self.backend
-                .put_document(&doc_id, existing_rev.as_deref(), note)
+                .put_document_rev(&doc_id, existing_rev.as_deref(), note)
                 .await
-                .map_err(|e| LiveSyncError::Backend(Box::new(e)))?;
+                .map_err(|e| LiveSyncError::Backend(Box::new(e)))
         }
-
-        Ok(())
     }
 
     /// Create or update a note with a custom chunk size (for testing).
