@@ -27,6 +27,8 @@ pub struct Config {
     pub lan_deny: Vec<IpNet>,
     pub trusted_proxies: Vec<IpNet>,
     pub log_json: bool,
+    /// Whether `edit`, `create` and `append` are offered (`WRITE_TOOLS=on`).
+    pub write_tools: bool,
 }
 
 impl fmt::Debug for Config {
@@ -42,6 +44,7 @@ impl fmt::Debug for Config {
             .field("lan_deny", &self.lan_deny)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("log_json", &self.log_json)
+            .field("write_tools", &self.write_tools)
             .finish()
     }
 }
@@ -139,6 +142,14 @@ impl Config {
                 false
             }
         };
+        let write_tools = match get("WRITE_TOOLS").as_deref().map(str::trim) {
+            None | Some("") | Some("off") => false,
+            Some("on") => true,
+            Some(other) => {
+                errors.push(format!("WRITE_TOOLS must be \"on\" or \"off\", not {other:?}"));
+                false
+            }
+        };
 
         match (
             public_url,
@@ -175,6 +186,7 @@ impl Config {
                 lan_deny,
                 trusted_proxies,
                 log_json,
+                write_tools,
             }),
             _ => Err(ConfigError(errors)),
         }
@@ -307,6 +319,7 @@ mod tests {
         assert_eq!(c.lan_allow[1].to_string(), "192.168.1.5/32");
         assert!(c.trusted_proxies.is_empty());
         assert!(!c.log_json);
+        assert!(!c.write_tools);
         assert!(!format!("{c:?}").contains(&STANDARD.encode(c.server_key)));
         let a = c.auth_config();
         assert_eq!(a.lan_deny, c.lan_deny);
@@ -335,6 +348,7 @@ mod tests {
             ("TRUSTED_PROXIES", "10.0.0.0/8,x", "not a CIDR"),
             ("LISTEN_ADDR", "8787", "LISTEN_ADDR"),
             ("LOG_FORMAT", "yaml", "LOG_FORMAT"),
+            ("WRITE_TOOLS", "yes", "WRITE_TOOLS"),
         ];
         for (name, value, expect) in cases {
             let mut pairs = complete(&key);
@@ -367,8 +381,10 @@ mod tests {
         let mut pairs = complete(&key);
         pairs.push(("LOG_FORMAT", "json".into()));
         pairs.push(("LISTEN_ADDR", "0.0.0.0:9000".into()));
+        pairs.push(("WRITE_TOOLS", "on".into()));
         let c = parse(&pairs).unwrap();
         assert!(c.log_json);
+        assert!(c.write_tools);
         assert_eq!(c.listen_addr.port(), 9000);
     }
 }

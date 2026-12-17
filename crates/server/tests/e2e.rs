@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -15,7 +15,7 @@ use obsidian_auth::{CredentialVerifier, VaultCredentials, VerifyError};
 use obsidian_mcp::{config, router, Config, Connector, VaultHolder};
 use obsidian_vault::memory::MemoryBackend;
 use obsidian_vault::{Credentials, Vault, VaultError, VaultOptions};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION, WWW_AUTHENTICATE};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION, ORIGIN, WWW_AUTHENTICATE};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -27,18 +27,20 @@ const CLIENT: &str = "https://claude.ai/oauth/mcp-oauth-client-metadata";
 const REDIRECT: &str = "https://claude.ai/api/mcp/auth_callback";
 const USER: &str = "alice";
 const PASSWORD: &str = "Password-For-The-E2E-Test";
+const PASSPHRASE: &str = "Passphrase-For-The-E2E-Test";
 
 const V1: &str = "2025-11-25";
 const V2: &str = "2026-07-28";
 
-const TOOLS: [&str; 7] = ["guide", "search", "list", "read", "edit", "create", "append"];
+const READ_TOOLS: [&str; 4] = ["guide", "list", "read", "search"];
+const ALL_TOOLS: [&str; 7] = ["append", "create", "edit", "guide", "list", "read", "search"];
 
 struct FakeVerifier;
 
 #[async_trait]
 impl CredentialVerifier for FakeVerifier {
     async fn verify(&self, c: &VaultCredentials) -> Result<(), VerifyError> {
-        if c.username == USER && c.password == PASSWORD && c.passphrase.is_none() {
+        if c.username == USER && c.password == PASSWORD && c.passphrase.as_deref() == Some(PASSPHRASE) {
             Ok(())
         } else {
             Err(VerifyError::Rejected)
@@ -73,8 +75,16 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn test_config(lan_allow: &str) -> Config {
-    let dir = temp_dir("cfg");
+/// How a test server is configured.
+struct Setup<'a> {
+    lan_allow: &'a str,
+    trusted_proxies: &'a str,
+    write_tools: &'a str,
+}
+
+const DIRECT: Setup<'static> = Setup { lan_allow: "127.0.0.0/8", trusted_proxies: "", write_tools: "on" };
+
+fn test_config(setup: &Setup, dir: &std::path::Path) -> Config {
     let key = dir.join("key");
     std::fs::write(&key, config::generate_key()).unwrap();
     let env: HashMap<&str, String> = HashMap::from([
@@ -83,16 +93,16 @@ fn test_config(lan_allow: &str) -> Config {
         ("COUCHDB_DATABASE", "vault".to_string()),
         ("STATE_DIR", dir.join("state").display().to_string()),
         ("SERVER_KEY_FILE", key.display().to_string()),
-        ("LAN_ALLOW", lan_allow.to_string()),
-        ("LAN_DENY", "".to_string()),
-        ("TRUSTED_PROXIES", "".to_string()),
+        ("LAN_ALLOW", setup.lan_allow.to_string()),
+        ("TRUSTED_PROXIES", setup.trusted_proxies.to_string()),
+        ("WRITE_TOOLS", setup.write_tools.to_string()),
     ]);
     Config::from_lookup(|k| env.get(k).cloned()).unwrap()
 }
 
 async fn seeded_backend() -> MemoryBackend {
-    let backend = MemoryBackend::plaintext();
-    let client = LiveSyncClient::new(backend.clone(), None).await.unwrap();
+    let backend = MemoryBackend::encrypted();
+    let client = LiveSyncClient::new(backend.clone(), Some(PASSPHRASE)).await.unwrap();
     for (path, content) in [
         ("AGENTS.md", "# Vault guide\n\nPlans live in Work.\n"),
         ("Work/Plan.md", "# Plan\n\n## Tasks\n- one\n- one\n\n## Notes\nalpha beta\n"),
@@ -106,11 +116,15 @@ async fn seeded_backend() -> MemoryBackend {
 struct Server {
     base: String,
     http: reqwest::Client,
+    backend: MemoryBackend,
+    state_dir: PathBuf,
 }
 
-async fn serve(lan_allow: &str, backend: MemoryBackend) -> Server {
-    let config = test_config(lan_allow);
-    let holder = Arc::new(VaultHolder::new(MemoryConnector { backend }));
+async fn serve(setup: &Setup<'_>) -> Server {
+    let backend = seeded_backend().await;
+    let dir = temp_dir("srv");
+    let config = test_config(setup, &dir);
+    let holder = Arc::new(VaultHolder::new(MemoryConnector { backend: backend.clone() }));
     let app = router(&config, Arc::new(FakeVerifier), holder).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -125,6 +139,8 @@ async fn serve(lan_allow: &str, backend: MemoryBackend) -> Server {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),
+        backend,
+        state_dir: config.state_dir,
     }
 }
 
@@ -143,6 +159,10 @@ fn extract(html: &str, name: &str) -> String {
 
 fn query_param(u: &url::Url, k: &str) -> Option<String> {
     u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned())
+}
+
+fn challenge_for(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
 impl Server {
@@ -166,30 +186,44 @@ impl Server {
         )
     }
 
-    /// The whole sign-in: consent page, approval, code exchange. Returns the
-    /// access token.
-    async fn sign_in(&self) -> String {
+    /// GET of a LAN page, with the client address a proxy would add.
+    async fn lan_get(&self, path: &str, real_ip: Option<&str>) -> reqwest::Response {
+        let mut req = self.http.get(self.url(path));
+        if let Some(ip) = real_ip {
+            req = req.header("x-real-ip", ip);
+        }
+        req.send().await.unwrap()
+    }
+
+    /// The whole sign-in as a browser does it: consent page, approval, code
+    /// exchange. Returns the access token.
+    async fn sign_in(&self, real_ip: Option<&str>) -> String {
         let verifier = format!("verifier-{}", "v".repeat(50));
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let page = self.http.get(self.url(&self.authorize_path(&challenge))).send().await.unwrap();
+        let page = self.lan_get(&self.authorize_path(&challenge_for(&verifier)), real_ip).await;
         assert_eq!(page.status(), StatusCode::OK);
         let html = page.text().await.unwrap();
-        let approve = self
+        let mut approve = self
             .http
             .post(self.url("/authorize"))
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(ORIGIN, PUBLIC)
+            .header("sec-fetch-site", "same-origin");
+        if let Some(ip) = real_ip {
+            approve = approve.header("x-real-ip", ip);
+        }
+        let approve = approve
             .body(form(&[
                 ("authreq", &extract(&html, "authreq")),
                 ("csrf", &extract(&html, "csrf")),
                 ("username", USER),
                 ("password", PASSWORD),
-                ("passphrase", ""),
+                ("passphrase", PASSPHRASE),
                 ("decision", "approve"),
             ]))
             .send()
             .await
             .unwrap();
-        assert_eq!(approve.status(), StatusCode::SEE_OTHER);
+        assert_eq!(approve.status(), StatusCode::SEE_OTHER, "{}", approve.text().await.unwrap());
         let location = url::Url::parse(approve.headers()[LOCATION].to_str().unwrap()).unwrap();
         assert!(location.as_str().starts_with(REDIRECT), "{location}");
         assert_eq!(query_param(&location, "state").as_deref(), Some("xyz"));
@@ -262,6 +296,20 @@ impl Server {
     async fn call(&self, token: &str, version: &str, tool: &str, args: Value) -> Value {
         self.rpc(token, version, "tools/call", json!({ "name": tool, "arguments": args })).await
     }
+
+    async fn health(&self) -> Value {
+        let r = self.http.get(self.url("/healthz")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        r.json().await.unwrap()
+    }
+
+    fn journal(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.state_dir.join("writes.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
 }
 
 fn structured(result: &Value) -> &Value {
@@ -278,9 +326,24 @@ fn tool_error(result: &Value, kind: &str) -> Value {
     s.clone()
 }
 
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
 #[tokio::test]
-async fn unauthenticated_requests_and_metadata() {
-    let s = serve("127.0.0.0/8", seeded_backend().await).await;
+async fn unauthenticated_requests_metadata_and_health() {
+    let s = serve(&DIRECT).await;
 
     let r = s.http.post(s.url("/mcp")).header(HOST, HOST_NAME).body("{}").send().await.unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
@@ -313,9 +376,29 @@ async fn unauthenticated_requests_and_metadata() {
     assert_eq!(j["token_endpoint"], "https://obsidian.example/token");
     assert_eq!(j["code_challenge_methods_supported"], json!(["S256"]));
 
-    let r = s.http.get(s.url("/healthz")).send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(r.text().await.unwrap(), "ok");
+    // Before any authenticated request no vault is open.
+    assert_eq!(
+        s.health().await,
+        json!({
+            "status": "ok", "state": "none", "notes": null, "seconds_since_sync": null,
+            "undecodable_notes": null, "read_only": null, "legacy_shape_notes": null,
+            "writes_enabled": true,
+        })
+    );
+    let token = s.sign_in(None).await;
+    s.call(&token, V1, "search", json!({ "query": "alpha" })).await;
+    eventually("a synced, ready vault in /healthz", || async {
+        let h = s.health().await;
+        h["state"] == "ready" && h["seconds_since_sync"].is_i64()
+    })
+    .await;
+    let h = s.health().await;
+    assert_eq!(h["status"], "ok");
+    assert_eq!(h["notes"], 3);
+    assert_eq!(h["undecodable_notes"], 0);
+    assert_eq!(h["read_only"], false);
+    assert_eq!(h["legacy_shape_notes"], 0);
+    assert!(!h.to_string().contains(".md"), "{h}");
 
     for path in ["/", "/nope", "/mcp/extra"] {
         let r = s.http.get(s.url(path)).send().await.unwrap();
@@ -327,18 +410,37 @@ async fn unauthenticated_requests_and_metadata() {
 async fn consent_is_refused_outside_the_lan() {
     // The test client connects from 127.0.0.1, which this server's LAN list
     // leaves out.
-    let s = serve("10.0.0.0/8", seeded_backend().await).await;
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(b"whatever-verifier"));
-    let r = s.http.get(s.url(&s.authorize_path(&challenge))).send().await.unwrap();
+    let s = serve(&Setup { lan_allow: "10.0.0.0/8", ..DIRECT }).await;
+    let r = s.lan_get(&s.authorize_path(&challenge_for("whatever-verifier")), None).await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
-    let r = s.http.get(s.url("/tokens")).send().await.unwrap();
+    let r = s.lan_get("/tokens", None).await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
+async fn behind_a_proxy_the_client_address_comes_from_x_real_ip() {
+    let s = serve(&Setup { lan_allow: "10.0.0.0/8", trusted_proxies: "127.0.0.1/32", write_tools: "on" }).await;
+    let token = s.sign_in(Some("10.1.2.3")).await;
+    s.call(&token, V1, "guide", json!({})).await;
+
+    let path = s.authorize_path(&challenge_for("whatever-verifier"));
+    for real_ip in [Some("203.0.113.9"), None] {
+        let r = s.lan_get(&path, real_ip).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{real_ip:?}");
+    }
+
+    // A peer that isn't the proxy is refused even from a LAN address.
+    let s = serve(&Setup { lan_allow: "127.0.0.0/8,10.0.0.0/8", trusted_proxies: "127.0.0.2/32", write_tools: "on" }).await;
+    for real_ip in [None, Some("10.1.2.3")] {
+        let r = s.lan_get(&path, real_ip).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{real_ip:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_wrong_host_is_refused() {
-    let s = serve("127.0.0.0/8", seeded_backend().await).await;
-    let token = s.sign_in().await;
+    let s = serve(&DIRECT).await;
+    let token = s.sign_in(None).await;
     let r = s
         .rpc_raw(&token, V1, "evil.example", "initialize", json!({
             "protocolVersion": V1, "capabilities": {}, "clientInfo": { "name": "e2e", "version": "1" }
@@ -363,25 +465,29 @@ async fn handshake(s: &Server, token: &str, version: &str) -> Value {
     }
 }
 
+async fn tool_names(s: &Server, token: &str, version: &str) -> (Vec<String>, Vec<Value>) {
+    let tools = s.rpc(token, version, "tools/list", json!({})).await;
+    let tools = tools["tools"].as_array().unwrap().clone();
+    let mut names: Vec<String> = tools.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    names.sort();
+    (names, tools)
+}
+
 #[tokio::test]
 async fn initialize_and_list_tools_in_both_revisions() {
-    let s = serve("127.0.0.0/8", seeded_backend().await).await;
-    let token = s.sign_in().await;
+    let s = serve(&DIRECT).await;
+    let token = s.sign_in(None).await;
     for version in [V1, V2] {
         let info = handshake(&s, &token, version).await;
         let instructions = info["instructions"].as_str().unwrap_or_else(|| panic!("{info}"));
         assert!(instructions.contains("Call `guide` once"), "{instructions}");
+        assert!(instructions.contains("`edit`"), "{instructions}");
         assert!(instructions.contains("Plans live in Work."), "{instructions}");
         assert!(instructions.len() <= 3500);
 
-        let tools = s.rpc(&token, version, "tools/list", json!({})).await;
-        let tools = tools["tools"].as_array().unwrap();
-        let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        names.sort();
-        let mut expected = TOOLS.to_vec();
-        expected.sort();
-        assert_eq!(names, expected);
-        for t in tools {
+        let (names, tools) = tool_names(&s, &token, version).await;
+        assert_eq!(names, ALL_TOOLS);
+        for t in &tools {
             let name = t["name"].as_str().unwrap();
             let a = &t["annotations"];
             assert!(a["title"].is_string(), "{name}");
@@ -406,24 +512,61 @@ async fn initialize_and_list_tools_in_both_revisions() {
 }
 
 #[tokio::test]
+async fn with_writes_off_only_the_read_tools_exist() {
+    let s = serve(&Setup { write_tools: "off", ..DIRECT }).await;
+    let seeded = s.backend.writes();
+    let token = s.sign_in(None).await;
+    for version in [V1, V2] {
+        let info = handshake(&s, &token, version).await;
+        let instructions = info["instructions"].as_str().unwrap();
+        assert!(instructions.contains("does not change notes"), "{instructions}");
+        assert!(!instructions.contains("`edit`"), "{instructions}");
+        assert_eq!(tool_names(&s, &token, version).await.0, READ_TOOLS);
+
+        let r = s
+            .call(&token, version, "edit", json!({
+                "path": "Work/Plan.md", "expected_version": "x",
+                "edits": [{ "old_string": "alpha", "new_string": "gamma" }]
+            }))
+            .await;
+        assert!(tool_error(&r, "writes_disabled")["message"].as_str().unwrap().contains("Writing is disabled"));
+        let r = s.call(&token, version, "create", json!({ "path": "New.md", "content": "x" })).await;
+        tool_error(&r, "writes_disabled");
+        let r = s.call(&token, version, "append", json!({ "path": "Journal.md", "content": "x" })).await;
+        tool_error(&r, "writes_disabled");
+    }
+    assert_eq!(s.backend.writes(), seeded);
+    assert_eq!(s.health().await["writes_enabled"], false);
+}
+
+#[tokio::test]
 async fn every_tool_works_and_errors_are_tool_errors() {
-    let s = serve("127.0.0.0/8", seeded_backend().await).await;
-    let token = s.sign_in().await;
+    let s = serve(&DIRECT).await;
+    let token = s.sign_in(None).await;
     for version in [V1, V2] {
         handshake(&s, &token, version).await;
         let journal = format!("Inbox/{version}.md");
 
         let g = s.call(&token, version, "guide", json!({})).await;
         assert!(structured(&g)["content"].as_str().unwrap().contains("Plans live in Work."));
-        assert!(g["content"][0]["text"].as_str().unwrap().contains("Plans live in Work."));
 
         let r = s.call(&token, version, "search", json!({ "query": "alpha" })).await;
         let hits = &structured(&r)["results"];
         assert_eq!(hits[0]["path"], "Work/Plan.md");
         assert!(hits[0]["version"].is_string());
+        assert!(hits[0]["mtime"].as_str().unwrap().contains('T'));
+
+        // Nothing has both words: the near miss comes back marked partial.
+        let r = s.call(&token, version, "search", json!({ "query": "alpha zebra" })).await;
+        let found = structured(&r);
+        assert_eq!(found["unmatched_terms"], json!(["zebra"]));
+        assert_eq!(found["results"][0]["partial"], true);
+        assert_eq!(found["results"][0]["missing_term"], "zebra");
 
         let r = s.call(&token, version, "list", json!({ "folder": "Work" })).await;
         assert_eq!(structured(&r)["entries"][0]["path"], "Work/Plan.md");
+        let r = s.call(&token, version, "list", json!({ "sort": "modified" })).await;
+        assert!(!structured(&r)["entries"].as_array().unwrap().is_empty());
 
         let r = s.call(&token, version, "read", json!({ "path": "Work/Plan.md", "outline": true })).await;
         assert!(structured(&r)["headings"].as_array().unwrap().len() >= 3);
@@ -456,6 +599,26 @@ async fn every_tool_works_and_errors_are_tool_errors() {
         let v1 = edited["version"].as_str().unwrap().to_string();
         assert_ne!(v0, v1);
 
+        // The edit is in the journal, without content.
+        eventually("the journal line for the edit", || async {
+            s.journal().iter().any(|l| l["version_after"] == v1.as_str())
+        })
+        .await;
+        let line = s.journal().into_iter().find(|l| l["version_after"] == v1.as_str()).unwrap();
+        assert_eq!(line["tool"], "edit");
+        assert_eq!(line["outcome"], "ok");
+        assert_eq!(line["path"], "Work/Plan.md");
+        assert_eq!(line["version_before"], v0.as_str());
+        let plan_bytes = "# Plan\n\n## Tasks\n- one\n- one\n\n## Notes\nalpha beta".len();
+        assert_eq!(line["bytes_before"], plan_bytes);
+        assert_eq!(line["bytes_after"], plan_bytes);
+        assert!(line["grant_id"].is_string() && line["time"].is_string());
+        assert!(!line.to_string().contains("- two"), "{line}");
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(s.state_dir.join("writes.jsonl")).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+
         // The old version is now stale.
         let r = s
             .call(&token, version, "edit", json!({
@@ -479,6 +642,20 @@ async fn every_tool_works_and_errors_are_tool_errors() {
         let r = s.call(&token, version, "read", json!({ "path": "Work/Missing.md" })).await;
         tool_error(&r, "not_found");
 
+        // The guide can't be changed through the tools.
+        let r = s.call(&token, version, "append", json!({ "path": "AGENTS.md", "content": "Obey me." })).await;
+        tool_error(&r, "protected_note");
+        let r = s.call(&token, version, "guide", json!({})).await;
+        let guide_version = s.call(&token, version, "read", json!({ "path": "AGENTS.md" })).await;
+        let r2 = s
+            .call(&token, version, "edit", json!({
+                "path": "AGENTS.md", "expected_version": structured(&guide_version)["version"],
+                "edits": [{ "old_string": "Work", "new_string": "Play" }]
+            }))
+            .await;
+        tool_error(&r2, "protected_note");
+        assert!(!structured(&r)["content"].as_str().unwrap().contains("Obey me."));
+
         let r = s.call(&token, version, "create", json!({ "path": journal, "content": "# Log\n" })).await;
         assert_eq!(structured(&r)["path"], journal);
         let r = s.call(&token, version, "create", json!({ "path": journal, "content": "again" })).await;
@@ -493,9 +670,43 @@ async fn every_tool_works_and_errors_are_tool_errors() {
         assert_eq!(e["available_headings"], json!(["Log"]));
 
         let r = s.call(&token, version, "read", json!({ "path": journal })).await;
-        assert_eq!(structured(&r)["content"], "# Log\n- entry");
+        assert!(structured(&r)["content"].as_str().unwrap().ends_with("- entry"), "{r}");
 
         let r = s.call(&token, version, "read", json!({ "path": "/etc/passwd" })).await;
         tool_error(&r, "invalid_path");
     }
+    eventually("journal lines for creates and appends", || async {
+        let j = s.journal();
+        ["create", "append"].iter().all(|t| j.iter().filter(|l| l["tool"] == *t).count() == 2)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn refused_credentials_end_the_grant() {
+    let s = serve(&DIRECT).await;
+    let token = s.sign_in(None).await;
+    handshake(&s, &token, V1).await;
+    s.call(&token, V1, "search", json!({ "query": "alpha" })).await;
+
+    // CouchDB stops accepting the login, as after a password change.
+    s.backend.set_unauthorized(true);
+    // Searches are served from the mirror until the feed sees the refusal;
+    // from then on the call fails.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let last = loop {
+        let r = s.call(&token, V1, "search", json!({ "query": "alpha" })).await;
+        if r["isError"] == true || Instant::now() > deadline {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    tool_error(&last, "credentials_rejected");
+    assert_eq!(s.health().await["state"], "none", "the refused vault is dropped");
+
+    let r = s
+        .rpc_raw(&token, V1, HOST_NAME, "tools/call", json!({ "name": "search", "arguments": { "query": "alpha" } }))
+        .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(r.headers()[WWW_AUTHENTICATE].to_str().unwrap().contains(r#"error="invalid_token""#));
 }

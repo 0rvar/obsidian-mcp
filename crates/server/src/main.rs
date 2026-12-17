@@ -51,7 +51,7 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
         .with_context(|| format!("binding {}", config.listen_addr))?;
-    tracing::info!(listen_addr = %config.listen_addr, public_url = %config.public_url, "listening");
+    tracing::info!(listen_addr = %config.listen_addr, public_url = %config.public_url, write_tools = config.write_tools, "listening");
 
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())

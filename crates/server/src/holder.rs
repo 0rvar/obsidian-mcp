@@ -1,7 +1,7 @@
 //! The process's one vault connection, opened by the first authenticated
 //! request with that request's credentials.
 
-use std::sync::RwLock;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -9,10 +9,9 @@ use hmac::{Hmac, Mac};
 use livesync_core::SyncBackend;
 use livesync_couchdb::CouchDbBackend;
 use obsidian_auth::{CredentialVerifier, VaultCredentials, VerifyError};
-use obsidian_vault::{Credentials, Vault, VaultConfig, VaultError};
+use obsidian_vault::{Credentials, Vault, VaultConfig, VaultError, VaultState};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use tokio::sync::Mutex;
 
 /// How long opening a connection (the credential check, not the load) may
 /// take before the request gives up with [`VaultError::Unavailable`].
@@ -46,7 +45,11 @@ impl CredentialVerifier for CouchDbVerifier {
         match tokio::time::timeout(CONNECT_TIMEOUT, obsidian_vault::verify_credentials(&self.0, &creds)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(VaultError::CredentialsRejected)) => Err(VerifyError::Rejected),
-            Ok(Err(_)) | Err(_) => Err(VerifyError::Unavailable),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "sign-in check could not complete");
+                Err(VerifyError::Unavailable)
+            }
+            Err(_) => Err(VerifyError::Unavailable),
         }
     }
 }
@@ -59,8 +62,18 @@ pub fn to_vault_credentials(c: &VaultCredentials) -> Credentials {
     }
 }
 
+/// A keyed hash of one set of credentials; equal sets give equal values.
+#[derive(Clone, Copy)]
+pub struct Fingerprint([u8; 32]);
+
+impl Fingerprint {
+    fn matches(&self, other: &Fingerprint) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+}
+
 struct Current<B: SyncBackend + 'static> {
-    fingerprint: [u8; 32],
+    fingerprint: Fingerprint,
     vault: Vault<B>,
 }
 
@@ -69,12 +82,11 @@ pub struct VaultHolder<B: SyncBackend + 'static> {
     /// Random per process; keys the credential fingerprints so they mean
     /// nothing outside it.
     key: [u8; 32],
-    /// Held across a connect, so concurrent first requests open one
-    /// connection and the rest wait for it.
+    /// The open vault. Only ever locked briefly, never across an await.
     current: Mutex<Option<Current<B>>>,
-    /// The start of the vault's guide, for the server instructions; filled
-    /// once the mirror has loaded.
-    guide: RwLock<Option<String>>,
+    /// Held across a connect, so concurrent requests with new credentials
+    /// open one connection; requests matching the open vault never take it.
+    connecting: tokio::sync::Mutex<()>,
 }
 
 impl<B: SyncBackend + 'static> VaultHolder<B> {
@@ -85,11 +97,11 @@ impl<B: SyncBackend + 'static> VaultHolder<B> {
             connector: Box::new(connector),
             key,
             current: Mutex::new(None),
-            guide: RwLock::new(None),
+            connecting: tokio::sync::Mutex::new(()),
         }
     }
 
-    fn fingerprint(&self, c: &VaultCredentials) -> [u8; 32] {
+    pub fn fingerprint(&self, c: &VaultCredentials) -> Fingerprint {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("any key length works");
         for field in [Some(&c.username), Some(&c.password), c.passphrase.as_ref()] {
             match field {
@@ -101,46 +113,69 @@ impl<B: SyncBackend + 'static> VaultHolder<B> {
                 None => mac.update(&[0]),
             }
         }
-        mac.finalize().into_bytes().into()
+        Fingerprint(mac.finalize().into_bytes().into())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Current<B>>> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The open vault when it was opened with these credentials and CouchDB
+    /// has not refused them since. A refused one is dropped here.
+    fn matching(&self, fingerprint: &Fingerprint) -> Option<Vault<B>> {
+        let mut current = self.lock();
+        let c = current.as_ref()?;
+        if !c.fingerprint.matches(fingerprint) {
+            return None;
+        }
+        if c.vault.status().state == VaultState::CredentialsRejected {
+            tracing::info!("dropped the vault connection: CouchDB refused its credentials");
+            *current = None;
+            return None;
+        }
+        Some(c.vault.clone())
     }
 
     /// The vault for these credentials: the open one when they match it,
-    /// otherwise a new connection that replaces it once the credentials are
-    /// accepted. Refused credentials leave the open vault in place.
+    /// otherwise a new connection that replaces it once CouchDB accepts the
+    /// credentials. Refused credentials leave the open vault in place.
     pub async fn vault(&self, creds: &VaultCredentials) -> Result<Vault<B>, VaultError> {
         let fingerprint = self.fingerprint(creds);
-        let mut current = self.current.lock().await;
-        if let Some(c) = current.as_ref() {
-            if bool::from(c.fingerprint.ct_eq(&fingerprint)) {
-                return Ok(c.vault.clone());
-            }
+        if let Some(v) = self.matching(&fingerprint) {
+            return Ok(v);
+        }
+        let _connecting = self.connecting.lock().await;
+        if let Some(v) = self.matching(&fingerprint) {
+            return Ok(v);
         }
         let creds = to_vault_credentials(creds);
         let vault = tokio::time::timeout(CONNECT_TIMEOUT, self.connector.connect(&creds))
             .await
             .map_err(|_| VaultError::Unavailable)??;
-        if current.is_some() {
+        let replaced = self
+            .lock()
+            .replace(Current { fingerprint, vault: vault.clone() })
+            .is_some();
+        if replaced {
             tracing::info!("credentials differ from the open vault's; replaced the vault connection");
         } else {
             tracing::info!("opened the vault connection");
         }
-        *current = Some(Current { fingerprint, vault: vault.clone() });
-        *self.guide.write().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(vault)
     }
 
-    pub fn cached_guide(&self) -> Option<String> {
-        self.guide.read().unwrap_or_else(|e| e.into_inner()).clone()
+    /// Drops the open vault if it was opened with these credentials.
+    pub fn discard(&self, fingerprint: &Fingerprint) {
+        let mut current = self.lock();
+        if current.as_ref().is_some_and(|c| c.fingerprint.matches(fingerprint)) {
+            *current = None;
+            tracing::info!("dropped the vault connection: CouchDB refused its credentials");
+        }
     }
 
-    /// Refreshes the cached guide from a loaded vault.
-    pub async fn refresh_guide(&self, vault: &Vault<B>) {
-        if !vault.ready() {
-            return;
-        }
-        if let Ok(guide) = vault.guide().await {
-            *self.guide.write().unwrap_or_else(|e| e.into_inner()) = guide;
-        }
+    /// The open vault, whoever opened it; for health reporting.
+    pub fn current(&self) -> Option<Vault<B>> {
+        self.lock().as_ref().map(|c| c.vault.clone())
     }
 }
 
@@ -157,13 +192,14 @@ mod tests {
     struct Counting {
         backend: MemoryBackend,
         connects: Arc<AtomicUsize>,
+        gate: Arc<tokio::sync::Semaphore>,
     }
 
     #[async_trait]
     impl Connector<MemoryBackend> for Counting {
         async fn connect(&self, c: &Credentials) -> Result<Vault<MemoryBackend>, VaultError> {
             self.connects.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(self.gate.acquire().await.unwrap());
             if c.password == "wrong" {
                 return Err(VaultError::CredentialsRejected);
             }
@@ -180,25 +216,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_first_requests_open_one_connection_and_changes_replace_it() {
+    async fn one_connection_per_credentials_and_the_open_vault_keeps_serving() {
         let connects = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let holder = Arc::new(VaultHolder::new(Counting {
             backend: MemoryBackend::plaintext(),
             connects: connects.clone(),
+            gate: gate.clone(),
         }));
+
         let tasks: Vec<_> = (0..8)
             .map(|_| {
                 let h = holder.clone();
                 tokio::spawn(async move { h.vault(&creds("one")).await.map(drop) })
             })
             .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.add_permits(100);
         for t in tasks {
             t.await.unwrap().unwrap();
         }
         assert_eq!(connects.load(Ordering::SeqCst), 1);
 
-        holder.vault(&creds("one")).await.unwrap();
-        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        // While other credentials are being checked, the open vault serves.
+        let held = Arc::new(tokio::sync::Semaphore::new(0));
+        let slow = Arc::new(VaultHolder::new(Counting {
+            backend: MemoryBackend::plaintext(),
+            connects: Arc::new(AtomicUsize::new(0)),
+            gate: held.clone(),
+        }));
+        held.add_permits(1);
+        slow.vault(&creds("one")).await.unwrap();
+        let pending = {
+            let s = slow.clone();
+            tokio::spawn(async move { s.vault(&creds("two")).await.map(drop) })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(1), slow.vault(&creds("one")))
+            .await
+            .expect("the open vault is served during another connect")
+            .unwrap();
+        held.add_permits(1);
+        pending.await.unwrap().unwrap();
 
         // Refused credentials leave the open vault in place.
         assert_eq!(holder.vault(&creds("wrong")).await.err(), Some(VaultError::CredentialsRejected));
@@ -209,8 +268,13 @@ mod tests {
         holder.vault(&creds("two")).await.unwrap();
         assert_eq!(connects.load(Ordering::SeqCst), 3);
 
+        holder.discard(&holder.fingerprint(&creds("one")));
+        assert!(holder.current().is_some(), "discard leaves another user's vault");
+        holder.discard(&holder.fingerprint(&creds("two")));
+        assert!(holder.current().is_none());
+
         let mut with_passphrase = creds("two");
         with_passphrase.passphrase = Some(String::new());
-        assert_ne!(holder.fingerprint(&with_passphrase), holder.fingerprint(&creds("two")));
+        assert!(!holder.fingerprint(&with_passphrase).matches(&holder.fingerprint(&creds("two"))));
     }
 }
