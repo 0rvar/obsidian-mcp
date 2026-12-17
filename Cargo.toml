@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/livesync-core", "crates/livesync-couchdb", "crates/server"]
+members = ["crates/*"]
 resolver = "2"
 
 [workspace.package]
