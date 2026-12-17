@@ -2,15 +2,20 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use reqwest::Client;
 use std::collections::HashMap;
+use std::time::Duration;
 use tracing::debug;
 
-use livesync_core::{MilestoneInfo, RemoteSettings, SyncBackend, SyncParameters};
+use livesync_core::{
+    Change, ChangesPage, MilestoneInfo, RemoteSettings, SyncBackend, SyncParameters,
+};
 
 use crate::error::CouchDbError;
-use crate::types::ViewResponse;
+use crate::types::{ChangesResponse, ViewResponse};
 
 const SYNC_PARAMS_DOC_ID: &str = "_local/obsidian_livesync_sync_parameters";
 const MILESTONE_DOC_ID: &str = "_local/obsydian_livesync_milestone";
+/// How much longer than its longpoll timeout a changes request may take.
+const CHANGES_MARGIN: Duration = Duration::from_secs(30);
 
 /// CouchDB backend for LiveSync storage.
 pub struct CouchDbBackend {
@@ -117,6 +122,20 @@ impl SyncBackend for CouchDbBackend {
         matches!(
             error,
             CouchDbError::NotFound(_) | CouchDbError::Http { status: 404, .. }
+        )
+    }
+
+    fn is_conflict(error: &Self::Error) -> bool {
+        matches!(error, CouchDbError::Http { status: 409, .. })
+    }
+
+    fn is_unauthorized(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            CouchDbError::Http {
+                status: 401 | 403,
+                ..
+            }
         )
     }
 
@@ -362,5 +381,60 @@ impl SyncBackend for CouchDbBackend {
 
         debug!("Deleted document {}", doc_id);
         Ok(Some(rev))
+    }
+
+    async fn changes(
+        &self,
+        since: &str,
+        longpoll: Option<Duration>,
+        limit: Option<usize>,
+    ) -> Result<ChangesPage, Self::Error> {
+        let mut url = format!(
+            "{}/_changes?since={}",
+            self.db_url(),
+            urlencoding::encode(since)
+        );
+        // A plain request answers at once; a longpoll one may be held for
+        // its whole timeout, so the client waits that long plus a margin.
+        let wait = match longpoll {
+            Some(timeout) => {
+                url.push_str(&format!("&feed=longpoll&timeout={}", timeout.as_millis()));
+                timeout + CHANGES_MARGIN
+            }
+            None => CHANGES_MARGIN,
+        };
+        if let Some(limit) = limit {
+            url.push_str(&format!("&limit={limit}"));
+        }
+        let response = self
+            .client
+            .get(&url)
+            .header("Authorization", &self.auth_header)
+            .header("Accept", "application/json")
+            .timeout(wait)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(CouchDbError::Http {
+                status: response.status().as_u16(),
+                body: response.text().await.unwrap_or_default(),
+            });
+        }
+        let feed: ChangesResponse = response.json().await?;
+        Ok(ChangesPage {
+            results: feed
+                .results
+                .into_iter()
+                .map(|row| Change {
+                    id: row.id,
+                    deleted: row.deleted,
+                })
+                .collect(),
+            // CouchDB 2+ sends an opaque string; 1.x sent a number.
+            last_seq: match feed.last_seq {
+                serde_json::Value::String(seq) => seq,
+                other => other.to_string(),
+            },
+        })
     }
 }

@@ -206,6 +206,35 @@ pub struct NoteListing {
     pub doc_id: String,
 }
 
+/// One row of a changes feed: a document that changed, by ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub id: String,
+    /// The document was removed (a CouchDB tombstone, not LiveSync's
+    /// soft-delete flag, which arrives as an ordinary change).
+    pub deleted: bool,
+}
+
+/// One page of a changes feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangesPage {
+    pub results: Vec<Change>,
+    /// Opaque sequence to pass as `since` for the next page.
+    pub last_seq: String,
+}
+
+/// A note document decoded from its stored form: path decrypted, chunks
+/// reassembled and content decrypted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteDocument {
+    pub id: String,
+    pub path: String,
+    pub mtime: i64,
+    /// LiveSync's soft-delete flag; such a note has no content.
+    pub deleted: bool,
+    pub content: Option<String>,
+}
+
 /// Decrypted metadata from obfuscated path field
 #[derive(Debug, Clone, Deserialize)]
 pub struct DecryptedMeta {

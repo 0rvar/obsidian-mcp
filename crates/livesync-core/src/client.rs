@@ -12,7 +12,8 @@ use crate::error::{LiveSyncError, Result};
 use crate::frontmatter::{get_description, has_complete_frontmatter};
 use crate::hash::HashManager;
 use crate::types::{
-    DecryptedMeta, LiveSyncChunk, LiveSyncNote, LiveSyncSettings, NoteListing, RemoteSettings,
+    DecryptedMeta, LiveSyncChunk, LiveSyncNote, LiveSyncSettings, NoteDocument, NoteListing,
+    RemoteSettings,
 };
 
 /// Obfuscated path prefix
@@ -160,6 +161,154 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             settings,
             eden_manager,
         })
+    }
+
+    /// The storage backend this client reads and writes.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// The document ID a note at `path` is stored under.
+    pub fn doc_id(&self, path: &str) -> String {
+        self.compute_doc_id(path)
+    }
+
+    /// Decode stored note documents (as fetched by ID or listed) into their
+    /// paths and contents. Chunks not held in a document's Eden storage are
+    /// fetched in one bulk request for the whole batch.
+    ///
+    /// Only notes whose decrypted path `want` accepts get their content
+    /// decoded; the others come back with `content: None` and their chunks
+    /// are never fetched, so attachments cost nothing.
+    ///
+    /// The outer error is a failed chunk fetch. Each inner result is one
+    /// document: `None` for a document that is not a note (a chunk, an
+    /// internal document, a tombstone), an error for one that could not be
+    /// decoded (a missing chunk, a failed decryption).
+    pub async fn decode_note_documents(
+        &self,
+        docs: &[serde_json::Value],
+        want: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<Vec<Result<Option<NoteDocument>>>> {
+        struct Pending {
+            note: LiveSyncNote,
+            path: String,
+            mtime: i64,
+            children: Vec<String>,
+            decode: bool,
+        }
+        let mut pending = Vec::with_capacity(docs.len());
+        let mut wanted: Vec<String> = Vec::new();
+        for doc in docs {
+            let is_note = matches!(
+                doc.get("type").and_then(|v| v.as_str()),
+                Some("newnote" | "plain")
+            ) && doc.get("_deleted").and_then(|v| v.as_bool()) != Some(true);
+            if !is_note {
+                pending.push(Ok(None));
+                continue;
+            }
+            let parsed = serde_json::from_value::<LiveSyncNote>(doc.clone())
+                .map_err(LiveSyncError::from)
+                .and_then(|note| {
+                    let (path, mtime, children) = if note.is_path_obfuscated() {
+                        let meta = self.decrypt_path_meta(&note.path)?;
+                        (meta.path, meta.mtime, meta.children)
+                    } else {
+                        (note.path.clone(), note.mtime, note.children.clone())
+                    };
+                    Ok(Pending {
+                        decode: !note.deleted && want(&path),
+                        note,
+                        path,
+                        mtime,
+                        children,
+                    })
+                });
+            if let Ok(p) = &parsed {
+                if p.decode {
+                    let eden = EdenStorage::from_json(&p.note.eden);
+                    wanted.extend(
+                        p.children
+                            .iter()
+                            .filter(|id| eden.get_chunk(id).is_none())
+                            .cloned(),
+                    );
+                }
+            }
+            pending.push(parsed.map(Some));
+        }
+        wanted.sort();
+        wanted.dedup();
+        let chunks = if wanted.is_empty() {
+            HashMap::new()
+        } else {
+            self.bulk_get_chunk_data(&wanted).await?
+        };
+        Ok(pending
+            .into_iter()
+            .map(|entry| {
+                let Some(p) = entry? else {
+                    return Ok(None);
+                };
+                if !p.decode {
+                    return Ok(Some(NoteDocument {
+                        id: p.note.id,
+                        path: p.path,
+                        mtime: p.mtime,
+                        deleted: p.note.deleted,
+                        content: None,
+                    }));
+                }
+                let content = if p.children.is_empty() {
+                    if p.note.data.is_empty() {
+                        String::new()
+                    } else {
+                        self.decode_content(&p.note.data)?
+                    }
+                } else {
+                    let eden = EdenStorage::from_json(&p.note.eden);
+                    let mut combined = String::new();
+                    for id in &p.children {
+                        let data = match eden.get_chunk(id) {
+                            Some(chunk) => &chunk.data,
+                            None => chunks
+                                .get(id)
+                                .ok_or_else(|| LiveSyncError::MissingChunk(id.clone()))?,
+                        };
+                        combined.push_str(&self.decode_content(data)?);
+                    }
+                    combined
+                };
+                Ok(Some(NoteDocument {
+                    id: p.note.id,
+                    path: p.path,
+                    mtime: p.mtime,
+                    deleted: false,
+                    content: Some(content),
+                }))
+            })
+            .collect())
+    }
+
+    /// Whether the configured passphrase decrypts `doc`: `None` when the
+    /// client has no passphrase or the document holds nothing encrypted
+    /// (an internal document, a plaintext note), so it proves nothing.
+    pub fn check_passphrase(&self, doc: &serde_json::Value) -> Option<bool> {
+        self.crypto.as_ref()?;
+        let text = |key: &str| doc.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        match text("type") {
+            "newnote" | "plain" if text("path").starts_with(OBFUSCATED_PATH_PREFIX) => {
+                Some(self.decrypt_path_meta(text("path")).is_ok())
+            }
+            "leaf"
+                if doc.get("e_").and_then(|v| v.as_bool()) == Some(true)
+                    && !text("data").is_empty() =>
+            {
+                Some(self.decode_content(text("data")).is_ok())
+            }
+            _ => None,
+        }
     }
 
     /// List all notes.

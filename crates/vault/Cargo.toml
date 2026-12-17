@@ -1,0 +1,23 @@
+[package]
+name = "obsidian-vault"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# Exposes `memory::MemoryBackend`, an in-memory `SyncBackend` for tests.
+test-util = []
+
+[dependencies]
+livesync-core = { path = "../livesync-core" }
+livesync-couchdb = { path = "../livesync-couchdb" }
+async-trait = "0.1"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+tracing = "0.1"
+
+[dev-dependencies]
+obsidian-vault = { path = ".", features = ["test-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

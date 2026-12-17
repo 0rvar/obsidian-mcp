@@ -50,8 +50,12 @@ impl SyncBackend for Backend {
         }
         Ok(doc)
     }
-    async fn bulk_get_documents(&self, _: &[String]) -> Result<HashMap<String, Value>, Error> {
-        Ok(HashMap::new())
+    async fn bulk_get_documents(&self, ids: &[String]) -> Result<HashMap<String, Value>, Error> {
+        let s = self.0.lock().unwrap();
+        Ok(ids
+            .iter()
+            .filter_map(|id| s.docs.get(id).map(|d| (id.clone(), d.clone())))
+            .collect())
     }
     async fn put_document(&self, id: &str, rev: Option<&str>, mut doc: Value) -> Result<(), Error> {
         let mut s = self.0.lock().unwrap();
@@ -74,6 +78,14 @@ impl SyncBackend for Backend {
             .and_then(|v| v["_rev"].as_str().map(str::to_owned)))
     }
     async fn delete_document(&self, _: &str) -> Result<Option<String>, Error> {
+        unreachable!()
+    }
+    async fn changes(
+        &self,
+        _: &str,
+        _: Option<std::time::Duration>,
+        _: Option<usize>,
+    ) -> Result<livesync_core::ChangesPage, Error> {
         unreachable!()
     }
 }
@@ -276,4 +288,56 @@ fn missing_encryption_metadata_is_distinct_from_explicit_plaintext() {
         remote.protocol_version = Some(version);
         assert!(LiveSyncClient::from_remote_settings(Backend::default(), None, &remote).is_err());
     }
+}
+
+#[tokio::test]
+async fn note_documents_decode_with_their_chunks_and_soft_delete_flag() {
+    let (client, backend) = setup();
+    let long = "chunked content line\n".repeat(50);
+    client
+        .put_note_with_chunk_size("long.md", &long, 64)
+        .await
+        .unwrap();
+    client.put_note("short.md", "inline").await.unwrap();
+    client.put_note("gone.md", "x").await.unwrap();
+    let docs = backend.0.lock().unwrap().docs.clone();
+    let doc = |path: &str| docs[&client.doc_id(path)].clone();
+    let mut gone = doc("gone.md");
+    gone["deleted"] = true.into();
+    let leaf = docs.values().find(|d| d["type"] == "leaf").unwrap().clone();
+    let tombstone = serde_json::json!({"_id": "x", "_deleted": true});
+    let decoded = client
+        .decode_note_documents(
+            &[doc("long.md"), doc("short.md"), gone, leaf, tombstone],
+            &|_| true,
+        )
+        .await
+        .unwrap();
+    let decoded: Vec<_> = decoded.into_iter().map(Result::unwrap).collect();
+    let long_doc = decoded[0].as_ref().unwrap();
+    assert_eq!(
+        (long_doc.path.as_str(), long_doc.content.as_deref()),
+        ("long.md", Some(long.as_str()))
+    );
+    assert_eq!(
+        decoded[1].as_ref().unwrap().content.as_deref(),
+        Some("inline")
+    );
+    let gone = decoded[2].as_ref().unwrap();
+    assert!(gone.deleted && gone.content.is_none() && gone.path == "gone.md");
+    assert!(decoded[3].is_none() && decoded[4].is_none());
+
+    // A chunk the database does not have fails that document alone.
+    let mut broken = doc("long.md");
+    broken["children"][0] = "h:missing".into();
+    let decoded = client
+        .decode_note_documents(&[broken, doc("short.md")], &|p| p != "short.md")
+        .await
+        .unwrap();
+    assert!(matches!(decoded[0], Err(LiveSyncError::MissingChunk(_))));
+    // A note the caller does not want comes back without its content.
+    let skipped = decoded[1].as_ref().unwrap().as_ref().unwrap();
+    assert!(skipped.content.is_none() && !skipped.deleted);
+    // Plaintext documents prove nothing about a passphrase.
+    assert_eq!(client.check_passphrase(&doc("short.md")), None);
 }

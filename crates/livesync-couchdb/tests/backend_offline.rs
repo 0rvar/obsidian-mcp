@@ -100,3 +100,62 @@ async fn write_uses_supplied_revision_and_returns_conflict() {
     let requests = handle.join().unwrap();
     assert!(requests[0].contains("\"_rev\":\"2-current\""));
 }
+
+#[tokio::test]
+async fn changes_pass_the_sequence_back_verbatim_and_mark_deletions() {
+    let page = serde_json::json!({"results":[
+        {"seq":"5-g1A","id":"f:note","changes":[{"rev":"2-a"}]},
+        {"seq":"6-g1B","id":"f:gone","changes":[{"rev":"3-b"}],"deleted":true}
+    ],"last_seq":"6-g1B","pending":0});
+    let (url, handle) = server(vec![
+        ("200 OK", page.to_string()),
+        ("200 OK", r#"{"results":[],"last_seq":42}"#.into()),
+    ]);
+    let backend = CouchDbBackend::new(&url, "vault", "user", "password")
+        .await
+        .unwrap();
+    let first = backend
+        .changes(
+            "4-g1/+=",
+            Some(std::time::Duration::from_secs(60)),
+            Some(100),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.last_seq, "6-g1B");
+    assert_eq!(
+        first.results,
+        vec![
+            livesync_core::Change {
+                id: "f:note".into(),
+                deleted: false
+            },
+            livesync_core::Change {
+                id: "f:gone".into(),
+                deleted: true
+            },
+        ]
+    );
+    let legacy = backend.changes("now", None, None).await.unwrap();
+    assert_eq!(legacy.last_seq, "42");
+    assert!(legacy.results.is_empty());
+    let requests = handle.join().unwrap();
+    assert!(requests[0].starts_with(
+        "GET /vault/_changes?since=4-g1%2F%2B%3D&feed=longpoll&timeout=60000&limit=100 "
+    ));
+    assert!(requests[1].starts_with("GET /vault/_changes?since=now "));
+}
+
+#[tokio::test]
+async fn conflicts_and_refused_credentials_are_classified() {
+    use livesync_couchdb::CouchDbError;
+    let http = |status| CouchDbError::Http {
+        status,
+        body: String::new(),
+    };
+    assert!(CouchDbBackend::is_conflict(&http(409)));
+    assert!(!CouchDbBackend::is_conflict(&http(500)));
+    assert!(CouchDbBackend::is_unauthorized(&http(401)));
+    assert!(CouchDbBackend::is_unauthorized(&http(403)));
+    assert!(!CouchDbBackend::is_unauthorized(&http(404)));
+}

@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
+use std::time::Duration;
 
-use crate::types::RemoteSettings;
+use crate::types::{ChangesPage, RemoteSettings};
 
 /// Backend trait for LiveSync storage operations.
 ///
@@ -13,6 +14,16 @@ pub trait SyncBackend: Send + Sync {
 
     /// Whether a failed fetch means the document does not exist.
     fn is_not_found(_error: &Self::Error) -> bool {
+        false
+    }
+
+    /// Whether a failed write lost to a concurrent revision of the document.
+    fn is_conflict(_error: &Self::Error) -> bool {
+        false
+    }
+
+    /// Whether the store refused the credentials the backend was created with.
+    fn is_unauthorized(_error: &Self::Error) -> bool {
         false
     }
 
@@ -49,4 +60,18 @@ pub trait SyncBackend: Send + Sync {
     /// Delete a document by ID.
     /// Returns the deleted revision if successful, None if document didn't exist.
     async fn delete_document(&self, doc_id: &str) -> Result<Option<String>, Self::Error>;
+
+    /// Documents changed after the sequence `since`, without their bodies.
+    ///
+    /// `since` is an opaque sequence from an earlier page's `last_seq`, `"0"`
+    /// for the whole history, or `"now"` for none, which only returns the
+    /// current sequence. With `longpoll`, a call that finds nothing waits up
+    /// to that long for a change before returning an empty page. Each
+    /// document appears at most once per page, in its latest state.
+    async fn changes(
+        &self,
+        since: &str,
+        longpoll: Option<Duration>,
+        limit: Option<usize>,
+    ) -> Result<ChangesPage, Self::Error>;
 }

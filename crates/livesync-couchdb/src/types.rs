@@ -16,3 +16,17 @@ pub struct ViewRow {
     #[serde(default)]
     pub doc: Option<serde_json::Value>,
 }
+
+/// CouchDB `_changes` response (normal or longpoll feed)
+#[derive(Debug, Deserialize)]
+pub struct ChangesResponse {
+    pub results: Vec<ChangesRow>,
+    pub last_seq: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangesRow {
+    pub id: String,
+    #[serde(default)]
+    pub deleted: bool,
+}

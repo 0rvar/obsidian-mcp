@@ -17,6 +17,9 @@ pub enum LiveSyncError {
     #[error("Encoding error: {0}")]
     Encoding(String),
 
+    #[error("Chunk {0} of a note is missing")]
+    MissingChunk(String),
+
     #[error("Missing PBKDF2 salt - sync parameters not found")]
     MissingPbkdf2Salt,
 
