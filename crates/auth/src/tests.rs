@@ -1066,3 +1066,88 @@ async fn server_can_revoke_a_grant() {
     assert_invalid_grant(&t.refresh(&refresh).await);
     assert!(t.auth.revoke_grant(&grant).await, "unknown id");
 }
+
+#[tokio::test]
+async fn concurrent_refresh_during_a_failed_save_keeps_the_grant() {
+    let t = setup().await;
+    let (_, r0) = t.login().await;
+    // The first refresh's save is slow and fails; the second arrives while
+    // it is still in flight.
+    t.auth.inner.writer.delay_ms.store(50, Ordering::SeqCst);
+    t.auth.inner.writer.fail_once.store(true, Ordering::SeqCst);
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        let app = t.app.clone();
+        let body = form(&[("grant_type", "refresh_token"), ("refresh_token", &r0), ("client_id", CLIENT)]);
+        set.spawn(async move {
+            let req = Request::post("/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap();
+            send_to(app, req, Some(PUBLIC)).await
+        });
+    }
+    let results = set.join_all().await;
+    t.auth.inner.writer.delay_ms.store(0, Ordering::SeqCst);
+    let ok: Vec<&Resp> = results.iter().filter(|r| r.status == StatusCode::OK).collect();
+    assert_eq!(ok.len(), 1, "{:?}", results.iter().map(|r| r.status).collect::<Vec<_>>());
+    assert!(results.iter().any(|r| r.status == StatusCode::INTERNAL_SERVER_ERROR));
+    // The refresh token that was handed out is the current one.
+    let r1 = ok[0].json()["refresh_token"].as_str().unwrap().to_string();
+    let next = t.refresh(&r1).await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    assert_eq!(t.grant_count(), 1);
+    // And a plain retry after a failed save works too.
+    let r2 = next.json()["refresh_token"].as_str().unwrap().to_string();
+    t.auth.inner.writer.fail_once.store(true, Ordering::SeqCst);
+    assert_eq!(t.refresh(&r2).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(t.refresh(&r2).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn empty_client_secret_counts_as_absent() {
+    let t = setup().await;
+    let (code, verifier) = t.code().await;
+    let base = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", REDIRECT),
+        ("client_id", CLIENT),
+        ("code_verifier", verifier.as_str()),
+    ];
+    let mut with_secret = base.to_vec();
+    with_secret.push(("client_secret", "s3cret"));
+    let r = t.token(&with_secret).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.json()["error"], "invalid_client");
+    let mut empty = base.to_vec();
+    empty.push(("client_secret", ""));
+    assert_eq!(t.token(&empty).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn claude_com_callback_is_accepted() {
+    let t = setup().await;
+    let verifier = format!("{}{}", random_id(), random_id());
+    let ch = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let cb = "https://claude.com/api/mcp/auth_callback";
+    let page = t.get(&t.authorize_uri(&ch, &[("redirect_uri", cb)]), LAN).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let csp = page.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(csp.contains("form-action 'self' https://claude.com"), "{csp}");
+    let r = t.submit_consent(&page, "alice", PW, PP).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let loc = r.location();
+    assert!(loc.as_str().starts_with(cb));
+    let code = query_param(&loc, "code").unwrap();
+    let r = t
+        .token(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", cb),
+            ("client_id", CLIENT),
+            ("code_verifier", &verifier),
+        ])
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}

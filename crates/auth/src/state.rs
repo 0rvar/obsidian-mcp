@@ -140,6 +140,12 @@ pub(crate) struct Writer {
     written: tokio::sync::Mutex<u64>,
     #[cfg(test)]
     pub fail: std::sync::atomic::AtomicBool,
+    /// Fails the next write only.
+    #[cfg(test)]
+    pub fail_once: std::sync::atomic::AtomicBool,
+    /// Milliseconds each write waits before doing anything.
+    #[cfg(test)]
+    pub delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Writer {
@@ -149,6 +155,10 @@ impl Writer {
             written: tokio::sync::Mutex::new(0),
             #[cfg(test)]
             fail: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_once: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            delay_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -158,8 +168,15 @@ impl Writer {
             return Ok(());
         }
         #[cfg(test)]
-        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(Error::Io(std::io::Error::other("injected write failure")));
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let delay = self.delay_ms.load(SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            if self.fail.load(SeqCst) || self.fail_once.swap(false, SeqCst) {
+                return Err(Error::Io(std::io::Error::other("injected write failure")));
+            }
         }
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || write_file(&path, &snap.body))

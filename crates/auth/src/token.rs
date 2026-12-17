@@ -38,7 +38,8 @@ pub(crate) async fn token(State(auth): State<Auth>, body: Bytes) -> Response {
     let Some(p) = parse_params(&body) else {
         return error(StatusCode::BAD_REQUEST, "invalid_request", "a parameter was given more than once");
     };
-    if p.contains_key("client_secret") {
+    // A public client may send the field empty; that counts as absent.
+    if param(&p, "client_secret").is_some() {
         return error(StatusCode::UNAUTHORIZED, "invalid_client", "this server has only public clients");
     }
     match param(&p, "grant_type") {
@@ -194,6 +195,7 @@ async fn refresh(auth: &Auth, p: &Params) -> Response {
         }
     }
 
+    let _refresh = auth.inner.refresh_lock.lock().await;
     let mut store = auth.inner.store.lock().await;
     let Some(grant) = store.get_mut(&t.gid) else {
         return invalid_grant("grant revoked");

@@ -129,12 +129,23 @@ pub struct AllowedClient {
     pub name: String,
 }
 
+/// Claude's client id: its client metadata document URL.
+pub const CLAUDE_CLIENT_ID: &str = "https://claude.ai/oauth/mcp-oauth-client-metadata";
+
+/// The callbacks Claude may send the browser back to. Anthropic's docs say
+/// the callback may move to claude.com, so both are accepted. Add a new one
+/// here, or push onto `AllowedClient::redirect_uris` in the server's config.
+pub const CLAUDE_REDIRECT_URIS: &[&str] = &[
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+];
+
 impl AllowedClient {
     /// claude.ai, Claude Desktop and the mobile apps.
     pub fn claude_ai() -> Self {
         Self {
-            client_id: "https://claude.ai/oauth/mcp-oauth-client-metadata".into(),
-            redirect_uris: vec!["https://claude.ai/api/mcp/auth_callback".into()],
+            client_id: CLAUDE_CLIENT_ID.into(),
+            redirect_uris: CLAUDE_REDIRECT_URIS.iter().map(|u| u.to_string()).collect(),
             name: "Claude".into(),
         }
     }
@@ -188,8 +199,8 @@ impl std::fmt::Debug for AuthConfig {
 impl AuthConfig {
     /// A config with the defaults: claude.ai as the only client, the private
     /// and loopback ranges as LAN, an empty deny list, loopback as the trusted
-    /// proxy, the issuer as the only form origin and `https://claude.ai` as
-    /// the only bearer origin.
+    /// proxy, the issuer as the only form origin and `https://claude.ai` and
+    /// `https://claude.com` as the bearer origins.
     pub fn new(issuer: Url, resource: Url, server_key: [u8; 32], state_dir: PathBuf) -> Self {
         let nets = |l: &[&str]| l.iter().map(|s| s.parse().expect("valid CIDR")).collect();
         let form_origins = vec![issuer.origin().ascii_serialization()];
@@ -210,7 +221,7 @@ impl AuthConfig {
             lan_deny: Vec::new(),
             trusted_proxies: nets(&["127.0.0.0/8", "::1/128"]),
             form_origins,
-            bearer_origins: vec!["https://claude.ai".into()],
+            bearer_origins: vec!["https://claude.ai".into(), "https://claude.com".into()],
         }
     }
 }
@@ -246,6 +257,11 @@ pub(crate) struct Inner {
     pub verifier: Arc<dyn CredentialVerifier>,
     pub store: Mutex<Store>,
     pub writer: state::Writer,
+    /// Held for a whole refresh, from reading the grant through saving (or
+    /// rolling back) the rotation. Without it a second refresher could hand
+    /// out a rotation that the first then rolls back after a failed save,
+    /// and the token it returned would revoke the grant on its next use.
+    pub refresh_lock: Mutex<()>,
     /// Pending and recently used authorization codes.
     pub codes: Mutex<codes::Codes>,
     pub limiter: std::sync::Mutex<RateLimiter>,
@@ -254,6 +270,10 @@ pub(crate) struct Inner {
     pub verify_slot: Mutex<()>,
     /// Added to the system clock; tests move time with it.
     pub clock_offset: AtomicU64,
+    /// In tests the clock stands still at this time plus `clock_offset`, so
+    /// a wall-clock second ticking mid-test can't move a boundary.
+    #[cfg(test)]
+    pub clock_base: u64,
 }
 
 #[derive(Default)]
@@ -328,10 +348,13 @@ impl Auth {
                 verifier,
                 store: Mutex::new(store),
                 writer: state::Writer::new(&cfg.state_dir),
+                refresh_lock: Mutex::new(()),
                 codes: Mutex::new(codes::Codes::default()),
                 limiter: std::sync::Mutex::new(RateLimiter::default()),
                 verify_slot: Mutex::new(()),
                 clock_offset: AtomicU64::new(0),
+                #[cfg(test)]
+                clock_base: system_secs(),
             }),
         })
     }
@@ -367,8 +390,11 @@ impl Auth {
     }
 
     pub(crate) fn now(&self) -> u64 {
-        let sys = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        sys + self.inner.clock_offset.load(Ordering::Relaxed)
+        #[cfg(not(test))]
+        let base = system_secs();
+        #[cfg(test)]
+        let base = self.inner.clock_base;
+        base + self.inner.clock_offset.load(Ordering::Relaxed)
     }
 
     pub(crate) fn find_client(&self, client_id: &str) -> Option<&AllowedClient> {
@@ -521,6 +547,10 @@ pub(crate) enum LoginError {
     Locked,
     Rejected,
     Unavailable,
+}
+
+fn system_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 pub(crate) fn random_id() -> String {
