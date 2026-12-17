@@ -13,7 +13,7 @@ use crate::mirror::{Note, VERSION_LEN};
 use crate::paths::{folder_prefix, is_guide_path, is_note_path, nfc, note_path};
 use crate::search::{parse_query, score, terms_present, Snippet};
 use crate::text::{front_matter_keys, headings, lines};
-use crate::{backend_error, client_error, remote_write_block, rfc3339_ms, Vault, MAX_NOTE_BYTES};
+use crate::{rfc3339_ms, Vault, VaultState, MAX_NOTE_BYTES};
 
 /// The note at the vault root holding the user's standing instructions.
 const GUIDE_PATH: &str = "AGENTS.md";
@@ -23,6 +23,8 @@ const SEARCH_DEFAULT: usize = 10;
 const SEARCH_MAX: usize = 50;
 /// The most distinct terms one search may have.
 const SEARCH_MAX_TERMS: usize = 20;
+/// The longest query, in bytes.
+const SEARCH_MAX_QUERY_BYTES: usize = 1000;
 /// The most lines one read returns.
 const READ_MAX_LINES: usize = 2000;
 /// The most content bytes one read returns (always at least one whole line).
@@ -143,12 +145,19 @@ pub struct EditResult {
     pub version: String,
     pub replacements: usize,
     pub changes: Vec<ChangeContext>,
+    /// The note the successful write replaced.
+    pub before: NoteStamp,
+    /// The note as written.
+    pub after: NoteStamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WriteResult {
     pub path: String,
     pub version: String,
+    /// The note as written. A create replaces no note (at most a deleted
+    /// one), so it has no `before`.
+    pub after: NoteStamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -157,6 +166,27 @@ pub struct AppendResult {
     pub version: String,
     /// 1-based line where the appended text starts.
     pub first_line: usize,
+    /// The note the successful write replaced: after a retry, the text the
+    /// addition was finally made to.
+    pub before: NoteStamp,
+    /// The note as written.
+    pub after: NoteStamp,
+}
+
+/// A note's version and size in bytes, as one write found or left it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NoteStamp {
+    pub version: String,
+    pub bytes: usize,
+}
+
+impl NoteStamp {
+    fn of(content: &str) -> Self {
+        Self {
+            version: version_of(content),
+            bytes: content.len(),
+        }
+    }
 }
 
 fn version_of(content: &str) -> String {
@@ -186,15 +216,20 @@ fn check_version(version: &str) -> Result<()> {
     }
 }
 
-/// Refuses a write to the guide, to a read-only vault, or while the remote
-/// settings forbid writing (see [`crate::remote_write_block`]); those are
-/// read again when the last check is older than
+/// Refuses a write to the guide, to a read-only vault, to a rebuilt one,
+/// or while the remote settings forbid writing (see
+/// [`crate::remote_write_block`]); those are read again when the last
+/// check is older than
 /// [`VaultOptions::settings_recheck`](crate::VaultOptions::settings_recheck).
+/// The write itself reads them once more right before the note document.
 async fn guard_writable<B: SyncBackend + 'static>(vault: &Vault<B>, path: &str) -> Result<()> {
     if is_guide_path(path) {
         return Err(VaultError::ProtectedNote);
     }
     let shared = &vault.shared;
+    if shared.health().state == VaultState::Rebuilt {
+        return Err(VaultError::Rebuilt);
+    }
     if let Some(reason) = &shared.read_only {
         return Err(VaultError::ReadOnly {
             reason: reason.clone(),
@@ -209,24 +244,7 @@ async fn guard_writable<B: SyncBackend + 'static>(vault: &Vault<B>, path: &str) 
         .map(|(_, reason)| reason.clone());
     let reason = match fresh {
         Some(reason) => reason,
-        None => {
-            let settings = shared
-                .client
-                .backend()
-                .get_remote_settings()
-                .await
-                .map_err(|e| backend_error::<B>(&e))?;
-            let reason = remote_write_block(&settings, &shared.salt, shared.encrypted);
-            if let Some(reason) = &reason {
-                tracing::warn!(reason, "writes to the vault are refused");
-            }
-            *shared
-                .settings_check
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some((std::time::Instant::now(), reason.clone()));
-            reason
-        }
+        None => shared.check_settings_now().await?,
     };
     match reason {
         Some(reason) => Err(VaultError::ReadOnly { reason }),
@@ -270,8 +288,8 @@ impl<B: SyncBackend + 'static> Vault<B> {
     /// the mirror serves nothing more: every operation fails with
     /// [`VaultError::CredentialsRejected`].
     async fn loaded(&self) -> Result<()> {
-        if self.shared.health().state == crate::VaultState::CredentialsRejected {
-            return Err(VaultError::CredentialsRejected);
+        if let Some(error) = self.shared.stopped() {
+            return Err(error);
         }
         self.wait_ready(self.ready_timeout).await
     }
@@ -415,7 +433,12 @@ impl<B: SyncBackend + 'static> Vault<B> {
     ) -> Result<SearchResults> {
         let prefix = folder_prefix(folder)?;
         let limit = check_limit(limit, SEARCH_DEFAULT, SEARCH_MAX)?;
-        let terms = parse_query(&nfc(query));
+        if query.len() > SEARCH_MAX_QUERY_BYTES {
+            return Err(VaultError::InvalidArgument(format!(
+                "a query may be at most {SEARCH_MAX_QUERY_BYTES} bytes long"
+            )));
+        }
+        let terms = parse_query(&nfc(query), SEARCH_MAX_TERMS + 1);
         if terms.is_empty() {
             return Err(VaultError::InvalidArgument(
                 "query must contain at least one word".into(),
@@ -427,6 +450,14 @@ impl<B: SyncBackend + 'static> Vault<B> {
             )));
         }
         self.loaded().await?;
+        // A scan takes a permit before its snapshot, so waiting searches
+        // hold no copy of the notes.
+        let _permit = self
+            .shared
+            .scans
+            .acquire()
+            .await
+            .map_err(|_| VaultError::Unavailable)?;
         // The scan runs on the blocking pool over a snapshot of the notes, so
         // it holds neither the mirror lock nor an async worker.
         let notes: Vec<(String, Arc<Note>)> = self
@@ -555,6 +586,8 @@ impl<B: SyncBackend + 'static> Vault<B> {
                 version: version_of(&edited),
                 replacements,
                 changes: edit::change_contexts(&edited, &ranges),
+                before: NoteStamp::of(&content),
+                after: NoteStamp::of(&edited),
             }),
             Err(WriteFailure::Other(error)) => Err(error),
             Err(WriteFailure::Precondition) => Err(match self.current(&target).await? {
@@ -594,6 +627,7 @@ impl<B: SyncBackend + 'static> Vault<B> {
                     return Ok(WriteResult {
                         path: path.to_string(),
                         version: version_of(content),
+                        after: NoteStamp::of(content),
                     })
                 }
                 Err(WriteFailure::Other(error)) => return Err(error),
@@ -642,6 +676,8 @@ impl<B: SyncBackend + 'static> Vault<B> {
                         path: path.to_string(),
                         version: version_of(&text),
                         first_line,
+                        before: NoteStamp::of(&current),
+                        after: NoteStamp::of(&text),
                     })
                 }
                 Err(WriteFailure::Other(error)) => return Err(error),
@@ -674,21 +710,31 @@ impl<B: SyncBackend + 'static> Vault<B> {
         content: &str,
         condition: WriteCondition<'_>,
     ) -> std::result::Result<(), WriteFailure> {
+        if self.shared.read().is_duplicate(&nfc(&target.path)) {
+            return Err(WriteFailure::Other(VaultError::DuplicatePath));
+        }
         let client = &self.shared.client;
-        let sent_at = self.shared.read().epoch();
+        let observation = self.shared.observe();
         match client
             .put_note_at(&target.id, &target.path, content, condition)
             .await
         {
-            Ok(rev) => {
-                self.shared.write().record_write(
+            Ok(_) => {
+                let applied = self.shared.write().record_write(
                     target.path.clone(),
                     target.id.clone(),
-                    rev,
                     content.into(),
                     now_ms(),
-                    sent_at,
+                    observation.since,
                 );
+                drop(observation);
+                // Another report about the note overlapped this write, so
+                // which one the database holds is read rather than guessed.
+                if !applied {
+                    if let Err(error) = self.current(target).await {
+                        tracing::debug!(%error, "re-reading a note after a write failed; the feed will");
+                    }
+                }
                 Ok(())
             }
             Err(LiveSyncError::PreconditionFailed(_)) => Err(WriteFailure::Precondition),
@@ -698,20 +744,34 @@ impl<B: SyncBackend + 'static> Vault<B> {
                 tracing::warn!(chunk_id = %chunk, "a chunk ID is taken by other content; the write was refused");
                 Err(WriteFailure::Other(VaultError::Unavailable))
             }
+            Err(LiveSyncError::WritesBlocked(reason)) => {
+                Err(WriteFailure::Other(VaultError::ReadOnly { reason }))
+            }
+            Err(LiveSyncError::UnsupportedDocument(_)) => {
+                Err(WriteFailure::Other(VaultError::ReadOnly {
+                    reason: "this note is stored in LiveSync's old inline format, which LiveSync itself does not write over".into(),
+                }))
+            }
             Err(LiveSyncError::Backend(inner))
                 if inner.downcast_ref::<B::Error>().is_some_and(B::is_conflict) =>
             {
                 Err(WriteFailure::Precondition)
             }
             Err(error) => {
-                let error = client_error::<B>(&error);
-                if error == VaultError::CredentialsRejected {
+                drop(observation);
+                let error = self.shared.client_refusal(&error, true).await;
+                if matches!(
+                    error,
+                    VaultError::CredentialsRejected
+                        | VaultError::WriteForbidden
+                        | VaultError::Rebuilt
+                ) {
                     return Err(WriteFailure::Other(error));
                 }
                 match self.current(target).await {
                     Ok(Current::Live { hash, .. }) if hash == content_hash(content) => Ok(()),
-                    Err(VaultError::CredentialsRejected) => {
-                        Err(WriteFailure::Other(VaultError::CredentialsRejected))
+                    Err(error @ (VaultError::CredentialsRejected | VaultError::Rebuilt)) => {
+                        Err(WriteFailure::Other(error))
                     }
                     _ => Err(WriteFailure::Other(VaultError::WriteUnconfirmed)),
                 }
@@ -724,19 +784,22 @@ impl<B: SyncBackend + 'static> Vault<B> {
     async fn current(&self, target: &Target) -> Result<Current> {
         let client = &self.shared.client;
         let id = &target.id;
-        let fetched_at = self.shared.read().epoch();
+        let observation = self.shared.observe();
         let doc = match client.backend().get_document(id).await {
             Ok(doc) => doc,
             Err(error) if B::is_not_found(&error) => {
-                self.shared.write().remove_fetched(id, None, fetched_at);
+                self.shared.write().remove_fetched(id, observation.since);
                 return Ok(Current::Missing);
             }
-            Err(error) => return Err(backend_error::<B>(&error)),
+            Err(error) => return Err(self.shared.refusal(&error, false).await),
         };
-        let decoded = client
+        let decoded = match client
             .decode_note_documents(std::slice::from_ref(&doc), &is_note_path)
             .await
-            .map_err(|e| client_error::<B>(&e))?;
+        {
+            Ok(decoded) => decoded,
+            Err(error) => return Err(self.shared.client_refusal(&error, false).await),
+        };
         match decoded.into_iter().next() {
             Some(Ok(Some(note))) => {
                 let state = match &note.content {
@@ -746,11 +809,11 @@ impl<B: SyncBackend + 'static> Vault<B> {
                     },
                     _ => Current::Missing,
                 };
-                self.shared.write().apply(note, fetched_at);
+                self.shared.write().apply(note, observation.since);
                 Ok(state)
             }
             Some(Ok(None)) | None => Ok(Current::Missing),
-            Some(Err(error)) => Err(client_error::<B>(&error)),
+            Some(Err(error)) => Err(self.shared.client_refusal(&error, false).await),
         }
     }
 }
@@ -835,5 +898,36 @@ fn search_notes(notes: &[(String, Arc<Note>)], terms: &[String], limit: usize) -
         results: found.into_iter().take(take).map(|f| f.3).collect(),
         total,
         unmatched_terms,
+    }
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod scan_tests {
+    use std::time::Duration;
+
+    use crate::memory::MemoryBackend;
+    use crate::{Vault, VaultOptions, CONCURRENT_SCANS};
+
+    #[tokio::test]
+    async fn searches_wait_for_a_scan_permit() {
+        let backend = MemoryBackend::encrypted_for("pw");
+        let vault = Vault::start(backend, Some("pw"), VaultOptions::default())
+            .await
+            .unwrap();
+        vault.wait_ready(Duration::from_secs(5)).await.unwrap();
+        let held = vault
+            .shared
+            .scans
+            .acquire_many(CONCURRENT_SCANS as u32)
+            .await
+            .unwrap();
+        let search = tokio::spawn({
+            let vault = vault.clone();
+            async move { vault.search("x", None, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!search.is_finished());
+        drop(held);
+        assert!(search.await.unwrap().is_ok());
     }
 }

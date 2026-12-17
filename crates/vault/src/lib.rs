@@ -32,8 +32,8 @@ use tokio::task::JoinHandle;
 pub use edit::{ChangeContext, Edit};
 pub use error::{Result, VaultError};
 pub use ops::{
-    AppendResult, EditResult, HeadingEntry, ListEntry, ListPage, ListSort, Outline, ReadResult,
-    SearchHit, SearchResults, WriteResult,
+    AppendResult, EditResult, HeadingEntry, ListEntry, ListPage, ListSort, NoteStamp, Outline,
+    ReadResult, SearchHit, SearchResults, WriteResult,
 };
 pub use search::Snippet;
 
@@ -58,7 +58,9 @@ pub struct VaultOptions {
     /// How long one changes request waits for a change.
     pub longpoll_timeout: Duration,
     /// How long a check of the remote settings is trusted before a write
-    /// checks again (default [`SETTINGS_RECHECK`]).
+    /// checks again, and how often sync checks them for a rebuild (default
+    /// [`SETTINGS_RECHECK`]). Every write also checks them right before
+    /// its note document, whatever this says.
     pub settings_recheck: Duration,
 }
 
@@ -130,6 +132,11 @@ pub enum VaultState {
     /// The last several attempts to follow changes failed; the mirror may
     /// be out of date. Sync keeps retrying.
     Stalled,
+    /// The vault's database was rebuilt by a LiveSync device since this
+    /// mirror opened it (its encryption salt changed). Sync has stopped,
+    /// nothing is served from the old mirror, and every operation fails
+    /// with [`VaultError::Rebuilt`]; signing in again starts a new mirror.
+    Rebuilt,
 }
 
 /// The mirror's health, for the server to report.
@@ -140,7 +147,8 @@ pub struct VaultStatus {
     /// When a changes request last succeeded (RFC 3339), if one has.
     pub last_sync: Option<String>,
     /// Note documents that could not be decoded (a missing chunk, a
-    /// corrupt document). Each is fetched again when a chunk arrives.
+    /// corrupt document, another key). Each is fetched again when its own
+    /// document changes, or the chunk it lacked arrives.
     pub undecodable_notes: usize,
     /// Why writes are refused, when they are (see [`VaultError::ReadOnly`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -172,6 +180,27 @@ pub(crate) struct Shared<B: SyncBackend> {
     /// The last check of the remote settings: when, and why writes are
     /// refused (`None` when they are allowed).
     pub settings_check: Mutex<Option<(Instant, Option<String>)>>,
+    /// Searches allowed to scan the mirror at once.
+    pub scans: tokio::sync::Semaphore,
+}
+
+/// Searches that may scan the mirror at the same time; more wait.
+pub(crate) const CONCURRENT_SCANS: usize = 2;
+
+/// An observation of the database (see [`Mirror`]), from before its
+/// information is obtained until it is applied; ended when dropped.
+pub(crate) struct Observation<'a> {
+    mirror: &'a RwLock<Mirror>,
+    pub since: u64,
+}
+
+impl Drop for Observation<'_> {
+    fn drop(&mut self) {
+        self.mirror
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .end(self.since);
+    }
 }
 
 use mirror::Mirror;
@@ -202,6 +231,108 @@ impl<B: SyncBackend> Shared<B> {
         self.health
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Why sync has stopped for good, if it has.
+    pub fn stopped(&self) -> Option<VaultError> {
+        match self.health().state {
+            VaultState::CredentialsRejected => Some(VaultError::CredentialsRejected),
+            VaultState::Rebuilt => Some(VaultError::Rebuilt),
+            _ => None,
+        }
+    }
+
+    /// Records that sync has stopped in `state` and wakes everyone waiting
+    /// for the first load.
+    pub fn stop(&self, state: VaultState) {
+        self.health().state = state;
+        self.ready.send_modify(|_| {});
+    }
+
+    /// Begins an observation of the database (see [`Mirror`]).
+    pub fn observe(&self) -> Observation<'_> {
+        let since = self.write().begin();
+        Observation {
+            mirror: &self.mirror,
+            since,
+        }
+    }
+
+    /// Records that the database was rebuilt since this connection opened
+    /// it: sync stops and every operation fails with [`VaultError::Rebuilt`].
+    pub fn mark_rebuilt(&self) {
+        if self.health().state != VaultState::Rebuilt {
+            tracing::warn!("the vault's database was rebuilt; this connection stops");
+            self.stop(VaultState::Rebuilt);
+        }
+    }
+
+    /// Whether `settings` show the database rebuilt since this connection
+    /// opened it: its encryption salt changed.
+    pub fn is_rebuilt(&self, settings: &RemoteSettings) -> bool {
+        self.encrypted && settings.pbkdf2salt != self.salt
+    }
+
+    /// Reads the remote settings now and records the outcome: the rebuilt
+    /// state, or why writes are refused.
+    pub async fn check_settings_now(&self) -> Result<Option<String>> {
+        let settings = self
+            .client
+            .backend()
+            .get_remote_settings()
+            .await
+            .map_err(|e| backend_error::<B>(&e))?;
+        if self.is_rebuilt(&settings) {
+            self.mark_rebuilt();
+            return Err(VaultError::Rebuilt);
+        }
+        let reason = remote_write_block(&settings, self.encrypted);
+        if let Some(reason) = &reason {
+            tracing::warn!(reason, "writes to the vault are refused");
+        }
+        *self
+            .settings_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((Instant::now(), reason.clone()));
+        Ok(reason)
+    }
+
+    /// What a refused or failed request means for the caller. A 401 refuses
+    /// the login. A 403 refuses one request, unless an authenticated read
+    /// of the remote settings is refused as well: then the login no longer
+    /// opens the database. A write refused that way is
+    /// [`VaultError::WriteForbidden`].
+    pub async fn refusal(&self, error: &B::Error, write: bool) -> VaultError {
+        if B::is_unauthorized(error) {
+            return VaultError::CredentialsRejected;
+        }
+        if B::is_forbidden(error) {
+            return match self.client.backend().get_remote_settings().await {
+                Err(e) if B::is_unauthorized(&e) || B::is_forbidden(&e) => {
+                    VaultError::CredentialsRejected
+                }
+                _ if write => VaultError::WriteForbidden,
+                _ => VaultError::Unavailable,
+            };
+        }
+        tracing::warn!(%error, "vault backend request failed");
+        VaultError::Unavailable
+    }
+
+    /// [`Shared::refusal`] for a client failure.
+    pub async fn client_refusal(&self, error: &LiveSyncError, write: bool) -> VaultError {
+        match error {
+            LiveSyncError::DatabaseRebuilt => {
+                self.mark_rebuilt();
+                VaultError::Rebuilt
+            }
+            LiveSyncError::Backend(inner) => match inner.downcast_ref::<B::Error>() {
+                Some(inner) => self.refusal(inner, write).await,
+                None => client_error::<B>(error),
+            },
+            _ => client_error::<B>(error),
+        }
     }
 }
 
@@ -278,9 +409,11 @@ async fn couchdb(config: &VaultConfig, credentials: &Credentials) -> Result<Couc
     })
 }
 
-/// A backend failure as the caller sees it.
+/// A failed read of the remote settings (or of anything at sign-in) as
+/// the caller sees it: a 403 there means the login does not open the
+/// database.
 pub(crate) fn backend_error<B: SyncBackend>(error: &B::Error) -> VaultError {
-    if B::is_unauthorized(error) {
+    if B::is_unauthorized(error) || B::is_forbidden(error) {
         VaultError::CredentialsRejected
     } else {
         tracing::warn!(%error, "vault backend request failed");
@@ -299,6 +432,9 @@ pub(crate) fn client_error<B: SyncBackend>(error: &LiveSyncError) -> VaultError 
     VaultError::Unavailable
 }
 
+/// LiveSync's document for testing a passphrase: random letters encrypted
+/// like a chunk, created by the first device that syncs.
+const SYNCINFO_ID: &str = "syncinfo";
 /// How many encrypted note documents the passphrase is tried on.
 const PASSPHRASE_PROBE: usize = 5;
 /// The ID range of notes stored with path obfuscation: `f:` and a hash.
@@ -329,6 +465,8 @@ fn check_settings(settings: &RemoteSettings, passphrase: Option<&str>) -> Result
     }
     let read_only = if passphrase.is_none() {
         Some("the vault is not end-to-end encrypted, and writing to an unencrypted vault is not supported")
+    } else if tweaks.encrypt.is_none() {
+        Some("the vault publishes no LiveSync settings (an older LiveSync version), so how it names and stores notes is unknown")
     } else if tweaks.handle_filename_case_sensitive == Some(true) {
         Some("the vault treats file names as case-sensitive, which is not supported for writing")
     } else if tweaks.id_derivation_version.is_some_and(|v| v != 0) {
@@ -342,24 +480,14 @@ fn check_settings(settings: &RemoteSettings, passphrase: Option<&str>) -> Result
 }
 
 /// Why writes must be refused right now, judged from freshly read remote
-/// settings, for a connection opened with `salt`: a LiveSync device is
-/// rebuilding the database (the milestone is locked; LiveSync stops every
-/// device it has not accepted, and this one never registers), the salt
-/// changed (the database was rebuilt, so notes encrypted with this
-/// connection's key could be read by no device), or the settings changed
-/// to ones this crate does not write.
-pub(crate) fn remote_write_block(
-    settings: &RemoteSettings,
-    salt: &str,
-    encrypted: bool,
-) -> Option<String> {
+/// settings: a LiveSync device is rebuilding the database (the milestone
+/// is locked; LiveSync stops every device it has not accepted, and this one
+/// never registers), or the settings changed to ones this crate does not
+/// write. A changed salt is not a reason here but the rebuilt state (see
+/// [`Shared::is_rebuilt`]).
+pub(crate) fn remote_write_block(settings: &RemoteSettings, encrypted: bool) -> Option<String> {
     if settings.locked {
-        return Some("a LiveSync device is rebuilding the vault's database (it is locked); sign in again once the rebuild is done".into());
-    }
-    if encrypted && settings.pbkdf2salt != salt {
-        return Some(
-            "the vault's database was rebuilt since this session signed in; sign in again".into(),
-        );
+        return Some("a LiveSync device is rebuilding the vault's database (it is locked); try again once the rebuild is done".into());
     }
     let passphrase = encrypted.then_some("x");
     match check_settings(settings, passphrase) {
@@ -378,10 +506,10 @@ pub(crate) fn remote_write_block(
 ///   encrypted, and when the settings don't say, exactly when the database
 ///   holds obfuscated notes;
 /// - with a passphrase, it decrypts at least one of the first obfuscated
-///   note documents. A vault with no obfuscated notes at all has nothing to
-///   prove the passphrase against and is accepted, with a warning: notes
-///   written through it are encrypted with that passphrase, and Obsidian
-///   reports them as undecryptable if it was wrong.
+///   note documents or LiveSync's `syncinfo` document. A vault with
+///   neither has nothing to prove the passphrase against and is refused
+///   ([`VaultError::Unsupported`]): notes written with a wrong passphrase
+///   would be unreadable on every device.
 ///
 /// Also returns why writes must be refused, if they must (see
 /// [`check_settings`]).
@@ -433,21 +561,24 @@ async fn open_client<B: SyncBackend + 'static>(
         }
     })?;
     if passphrase.is_some() {
+        let mut evidence = probe;
+        evidence.push(SYNCINFO_ID.to_owned());
         let docs = client
             .backend()
-            .bulk_get_documents(&probe)
+            .bulk_get_documents(&evidence)
             .await
             .map_err(|e| backend_error::<B>(&e))?;
-        let verdicts: Vec<bool> = probe
+        let verdicts: Vec<bool> = evidence
             .iter()
             .filter_map(|id| docs.get(id))
             .filter_map(|doc| client.check_passphrase(doc))
             .collect();
         if verdicts.is_empty() {
-            tracing::warn!(
-                "the vault has no encrypted notes to check the passphrase against; accepting it"
-            );
-        } else if !verdicts.contains(&true) {
+            return Err(VaultError::Unsupported {
+                reason: "nothing in it proves the passphrase yet (it has no encrypted notes and no LiveSync sync information); set it up from Obsidian first".into(),
+            });
+        }
+        if !verdicts.contains(&true) {
             return Err(VaultError::CredentialsRejected);
         }
     }
@@ -468,7 +599,7 @@ impl<B: SyncBackend + 'static> Vault<B> {
     ) -> Result<Self> {
         let (client, read_only, settings) = open_client(backend, passphrase).await?;
         let encrypted = passphrase.is_some();
-        let remote_block = remote_write_block(&settings, &settings.pbkdf2salt, encrypted);
+        let remote_block = remote_write_block(&settings, encrypted);
         let (ready, _) = watch::channel(false);
         let ready_timeout = options.ready_timeout;
         let shared = Arc::new(Shared {
@@ -485,6 +616,7 @@ impl<B: SyncBackend + 'static> Vault<B> {
             encrypted,
             salt: settings.pbkdf2salt.clone(),
             settings_check: Mutex::new(Some((Instant::now(), remote_block))),
+            scans: tokio::sync::Semaphore::new(CONCURRENT_SCANS),
         });
         let task = tokio::spawn(sync::run(shared.clone()));
         Ok(Self {
@@ -499,16 +631,24 @@ impl<B: SyncBackend + 'static> Vault<B> {
         *self.shared.ready.borrow()
     }
 
-    /// Waits up to `timeout` for the first load to finish.
+    /// Waits up to `timeout` for the first load to finish. Fails at once
+    /// when sync has stopped for good (refused credentials, a rebuild).
     pub async fn wait_ready(&self, timeout: Duration) -> Result<()> {
         let mut ready = self.shared.ready.subscribe();
-        if *ready.borrow() {
-            return Ok(());
+        let waited = tokio::time::timeout(timeout, async {
+            ready
+                .wait_for(|r| *r || self.shared.stopped().is_some())
+                .await
+                .is_ok()
+        });
+        let _ = waited.await;
+        if let Some(error) = self.shared.stopped() {
+            return Err(error);
         }
-        let waited = tokio::time::timeout(timeout, async { ready.wait_for(|r| *r).await.is_ok() });
-        match waited.await {
-            Ok(true) => Ok(()),
-            _ => Err(VaultError::NotReady),
+        if *self.shared.ready.borrow() {
+            Ok(())
+        } else {
+            Err(VaultError::NotReady)
         }
     }
 

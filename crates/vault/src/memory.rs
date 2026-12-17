@@ -23,6 +23,8 @@ pub enum MemoryError {
     Unavailable,
     #[error("unauthorized")]
     Unauthorized,
+    #[error("forbidden")]
+    Forbidden,
 }
 
 #[derive(Default)]
@@ -46,6 +48,21 @@ struct State {
     /// [`MemoryBackend::release_bulk_get`] before answering.
     hold_bulk_get: bool,
     bulk_get_held: bool,
+    /// Documents the next bulk fetch leaves out, as if deleted meanwhile.
+    hide_in_bulk_get: Vec<String>,
+    /// Every request is refused with `Forbidden`.
+    forbidden: bool,
+    /// Document writes are refused with `Forbidden`.
+    writes_forbidden: bool,
+    /// The next settings read waits for [`MemoryBackend::release_settings_read`].
+    hold_settings: bool,
+    settings_held: bool,
+    /// The next note-document write is stored, then waits for
+    /// [`MemoryBackend::release_put`] before answering.
+    hold_put: bool,
+    put_held: bool,
+    /// Reads of each document (single and bulk).
+    fetches: HashMap<String, usize>,
 }
 
 /// A shared in-memory database; clones see the same documents.
@@ -54,6 +71,8 @@ pub struct MemoryBackend {
     state: Arc<Mutex<State>>,
     notify: Arc<Notify>,
     release: Arc<Notify>,
+    release_settings: Arc<Notify>,
+    release_put: Arc<Notify>,
 }
 
 impl MemoryBackend {
@@ -62,6 +81,8 @@ impl MemoryBackend {
             state: Default::default(),
             notify: Default::default(),
             release: Default::default(),
+            release_settings: Default::default(),
+            release_put: Default::default(),
         };
         backend.state().settings = Some(RemoteSettings {
             pbkdf2salt: SALT.into(),
@@ -86,6 +107,81 @@ impl MemoryBackend {
     /// A vault with end-to-end encryption and path obfuscation.
     pub fn encrypted() -> Self {
         Self::with_tweaks(true)
+    }
+
+    /// [`Self::encrypted`] holding LiveSync's `syncinfo` document for
+    /// `passphrase`, which proves a passphrase in a vault without notes.
+    pub fn encrypted_for(passphrase: &str) -> Self {
+        let backend = Self::encrypted();
+        backend.add_syncinfo(passphrase);
+        backend
+    }
+
+    /// Stores a `syncinfo` document encrypted with `passphrase`, as
+    /// LiveSync's negotiation does.
+    pub fn add_syncinfo(&self, passphrase: &str) {
+        use base64::Engine;
+        let salt = base64::engine::general_purpose::STANDARD
+            .decode(SALT)
+            .expect("salt");
+        let crypto = livesync_core::LiveSyncCrypto::new(passphrase, &salt).expect("crypto");
+        let doc = serde_json::json!({
+            "type": "syncinfo",
+            "data": crypto.encrypt("abcdefghijklmnopqrstuvwxyzABCD").expect("encrypt"),
+            "e_": true,
+        });
+        Self::store(&mut self.state(), "syncinfo", doc);
+    }
+
+    /// Makes every request fail as CouchDB's 403 does.
+    pub fn set_forbidden(&self, refused: bool) {
+        self.state().forbidden = refused;
+    }
+
+    /// Makes document writes fail as CouchDB's 403 does when a validation
+    /// function refuses them.
+    pub fn forbid_writes(&self, refused: bool) {
+        self.state().writes_forbidden = refused;
+    }
+
+    /// Makes the next settings read wait for [`Self::release_settings_read`].
+    pub fn hold_next_settings_read(&self) {
+        self.state().hold_settings = true;
+    }
+
+    pub fn settings_read_held(&self) -> bool {
+        self.state().settings_held
+    }
+
+    pub fn release_settings_read(&self) {
+        self.state().settings_held = false;
+        self.release_settings.notify_waiters();
+    }
+
+    /// Makes the next bulk fetch leave `id` out, as if it were deleted
+    /// between the request and the read.
+    pub fn hide_in_next_bulk_get(&self, id: &str) {
+        self.state().hide_in_bulk_get.push(id.into());
+    }
+
+    /// Makes the next note-document write store the note and then wait for
+    /// [`Self::release_put`] before answering.
+    pub fn hold_next_put(&self) {
+        self.state().hold_put = true;
+    }
+
+    pub fn put_held(&self) -> bool {
+        self.state().put_held
+    }
+
+    pub fn release_put(&self) {
+        self.state().put_held = false;
+        self.release_put.notify_waiters();
+    }
+
+    /// How often document `id` has been read, singly or in bulk.
+    pub fn fetches(&self, id: &str) -> usize {
+        self.state().fetches.get(id).copied().unwrap_or(0)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -232,6 +328,8 @@ impl MemoryBackend {
     fn check(state: &State) -> Result<(), MemoryError> {
         if state.unauthorized {
             Err(MemoryError::Unauthorized)
+        } else if state.forbidden {
+            Err(MemoryError::Forbidden)
         } else if state.unavailable {
             Err(MemoryError::Unavailable)
         } else {
@@ -281,7 +379,23 @@ impl SyncBackend for MemoryBackend {
         matches!(error, MemoryError::Unauthorized)
     }
 
+    fn is_forbidden(error: &MemoryError) -> bool {
+        matches!(error, MemoryError::Forbidden)
+    }
+
     async fn get_remote_settings(&self) -> Result<RemoteSettings, MemoryError> {
+        let released = {
+            let mut state = self.state();
+            Self::check(&state)?;
+            state.hold_settings.then(|| {
+                state.hold_settings = false;
+                state.settings_held = true;
+                self.release_settings.notified()
+            })
+        };
+        if let Some(released) = released {
+            released.await;
+        }
         let state = self.state();
         Self::check(&state)?;
         state.settings.clone().ok_or(MemoryError::NotFound)
@@ -303,8 +417,9 @@ impl SyncBackend for MemoryBackend {
     }
 
     async fn get_document(&self, id: &str) -> Result<Value, MemoryError> {
-        let state = self.state();
+        let mut state = self.state();
         Self::check(&state)?;
+        *state.fetches.entry(id.into()).or_default() += 1;
         state.docs.get(id).cloned().ok_or(MemoryError::NotFound)
     }
 
@@ -315,8 +430,13 @@ impl SyncBackend for MemoryBackend {
         let (found, released) = {
             let mut state = self.state();
             Self::check(&state)?;
+            for id in ids {
+                *state.fetches.entry(id.clone()).or_default() += 1;
+            }
+            let hidden = std::mem::take(&mut state.hide_in_bulk_get);
             let found: HashMap<String, Value> = ids
                 .iter()
+                .filter(|id| !hidden.contains(id))
                 .filter_map(|id| state.docs.get(id).map(|doc| (id.clone(), doc.clone())))
                 .collect();
             let released = state.hold_bulk_get.then(|| {
@@ -347,20 +467,33 @@ impl SyncBackend for MemoryBackend {
         rev: Option<&str>,
         doc: Value,
     ) -> Result<Option<String>, MemoryError> {
-        let mut state = self.state();
-        Self::check(&state)?;
-        let current = state.docs.get(id).and_then(|d| d["_rev"].as_str());
-        if current != rev {
-            return Err(MemoryError::Conflict);
-        }
-        let leaf = doc["type"] == "leaf";
-        let written = Self::store(&mut state, id, doc);
-        let lost = !leaf && state.lose_responses > 0;
-        if lost {
-            state.lose_responses -= 1;
-        }
-        drop(state);
+        let (written, lost, released) = {
+            let mut state = self.state();
+            Self::check(&state)?;
+            if state.writes_forbidden {
+                return Err(MemoryError::Forbidden);
+            }
+            let current = state.docs.get(id).and_then(|d| d["_rev"].as_str());
+            if current != rev {
+                return Err(MemoryError::Conflict);
+            }
+            let leaf = doc["type"] == "leaf";
+            let written = Self::store(&mut state, id, doc);
+            let lost = !leaf && state.lose_responses > 0;
+            if lost {
+                state.lose_responses -= 1;
+            }
+            let released = (!leaf && state.hold_put).then(|| {
+                state.hold_put = false;
+                state.put_held = true;
+                self.release_put.notified()
+            });
+            (written, lost, released)
+        };
         self.notify.notify_waiters();
+        if let Some(released) = released {
+            released.await;
+        }
         if lost {
             return Err(MemoryError::Unavailable);
         }

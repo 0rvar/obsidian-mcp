@@ -699,18 +699,6 @@ async fn a_wrong_or_missing_passphrase_is_rejected_whatever_the_settings_say() {
 }
 
 #[tokio::test]
-async fn an_encrypted_vault_without_notes_accepts_any_passphrase() {
-    let backend = MemoryBackend::encrypted();
-    let vault = start(&backend, Some("anything")).await;
-    assert_eq!(vault.note_count(), 0);
-    // Without the encrypt setting and without notes, nothing marks it encrypted.
-    backend.set_encrypt_setting(None);
-    assert!(Vault::start(backend.clone(), Some(PASS), options())
-        .await
-        .is_ok());
-}
-
-#[tokio::test]
 async fn the_first_load_lists_ids_and_fetches_bodies_in_batches() {
     let backend = MemoryBackend::encrypted();
     let client = outside(&backend, Some(PASS)).await;
@@ -1219,10 +1207,9 @@ async fn a_rebuild_stops_writes() {
     v.append("Work/a.md", "three", None).await.unwrap();
     assert!(v.status().read_only.is_none());
     b.edit_settings(|s| s.pbkdf2salt = "AAAAAAAAAAAAAAAAAAAAAA==".into());
-    let error = v.create("n.md", "x").await.unwrap_err();
-    assert!(
-        matches!(&error, VaultError::ReadOnly { reason } if reason.contains("rebuilt")),
-        "{error:?}"
+    assert_eq!(
+        v.create("n.md", "x").await.unwrap_err(),
+        VaultError::Rebuilt
     );
     // A connection opened while the vault is locked starts read-only.
     let (b, _) = seeded(Some(PASS)).await;
@@ -1284,4 +1271,330 @@ async fn searches_are_limited_in_terms() {
     ));
     // Repeated terms count once.
     assert!(v.search(&"plan ".repeat(40), None, None).await.is_ok());
+}
+
+/// A rebuild changes the salt. A write that meets it (here inside the 30
+/// seconds a settings check is trusted, caught by the check right before
+/// the note document) puts the vault in a state the server acts on.
+#[tokio::test]
+async fn a_rebuild_met_by_a_write_needs_a_new_sign_in() {
+    let (b, _) = seeded(Some(PASS)).await;
+    let v = start(&b, Some(PASS)).await;
+    v.create("before.md", "x").await.unwrap();
+    b.edit_settings(|s| s.pbkdf2salt = "AAAAAAAAAAAAAAAAAAAAAA==".into());
+    assert_eq!(
+        v.create("n.md", "x").await.unwrap_err(),
+        VaultError::Rebuilt
+    );
+    assert_eq!(v.status().state, VaultState::Rebuilt);
+    assert_eq!(
+        v.read("Work/B/c.md", None, None).await.unwrap_err(),
+        VaultError::Rebuilt
+    );
+    let n = outside(&b, Some(PASS)).await.doc_id("n.md");
+    assert!(
+        b.document(&n).is_none(),
+        "a note was written with the old key"
+    );
+}
+
+/// Without any write, sync notices the rebuild and stops serving the old
+/// mirror.
+#[tokio::test]
+async fn a_rebuild_is_noticed_by_sync() {
+    let (b, _) = seeded(Some(PASS)).await;
+    let v = Vault::start(
+        b.clone(),
+        Some(PASS),
+        VaultOptions {
+            settings_recheck: Duration::from_millis(100),
+            ..options()
+        },
+    )
+    .await
+    .unwrap();
+    v.wait_ready(Duration::from_secs(5)).await.unwrap();
+    b.edit_settings(|s| s.pbkdf2salt = "AAAAAAAAAAAAAAAAAAAAAA==".into());
+    eventually("the rebuilt state", async || {
+        v.status().state == VaultState::Rebuilt
+    })
+    .await;
+    assert_eq!(
+        v.search("gamma", None, None).await.unwrap_err(),
+        VaultError::Rebuilt
+    );
+}
+
+/// CouchDB answers 403 when a validation function refuses a write: the
+/// login still works.
+#[tokio::test]
+async fn a_refused_write_is_not_a_refused_login() {
+    let (b, _) = seeded(Some(PASS)).await;
+    let v = start(&b, Some(PASS)).await;
+    b.forbid_writes(true);
+    assert_eq!(
+        v.create("n.md", "x").await.unwrap_err(),
+        VaultError::WriteForbidden
+    );
+    assert_eq!(v.status().state, VaultState::Ready);
+    assert!(v.read("Work/B/c.md", None, None).await.is_ok());
+    // A 403 that an authenticated read of the settings confirms is.
+    b.forbid_writes(false);
+    b.set_forbidden(true);
+    assert_eq!(
+        v.create("m.md", "x").await.unwrap_err(),
+        VaultError::CredentialsRejected
+    );
+}
+
+/// The feed's fetch of a note began, the note was hard-deleted (the fetch
+/// finds it gone), and a create of the same path was sent in between and
+/// acknowledged after the fetch reported the deletion.
+#[tokio::test]
+async fn a_create_racing_a_hard_deletion_is_readable_at_once() {
+    let (b, c) = seeded(Some(PASS)).await;
+    let v = start(&b, Some(PASS)).await;
+    let id = c.doc_id("A.md");
+    b.hold_next_bulk_get();
+    b.hide_in_next_bulk_get(&id);
+    c.put_note("A.md", "obsidian\n").await.unwrap();
+    eventually("the feed's fetch", async || b.bulk_get_held()).await;
+    b.delete_document(&id).await.unwrap();
+    b.hold_next_settings_read();
+    let create = tokio::spawn({
+        let v = v.clone();
+        async move { v.create("A.md", "mine\n").await }
+    });
+    eventually("the create's settings check", async || {
+        b.settings_read_held()
+    })
+    .await;
+    b.pause_feed(true);
+    b.release_bulk_get();
+    settle().await;
+    b.release_settings_read();
+    create.await.unwrap().unwrap();
+    assert_eq!(v.read("A.md", None, None).await.unwrap().content, "mine");
+}
+
+/// A local write is stored, then LiveSync settles a conflict on a sibling
+/// whose revision sorts lower, and the feed applies that winner before the
+/// write's acknowledgement arrives.
+#[tokio::test]
+async fn a_late_acknowledgement_does_not_restore_a_losing_revision() {
+    let (b, c) = seeded(Some(PASS)).await;
+    let v = start(&b, Some(PASS)).await;
+    let id = c.doc_id("Work/B/c.md");
+    b.hold_next_put();
+    let append = tokio::spawn({
+        let v = v.clone();
+        async move { v.append("Work/B/c.md", "local", None).await }
+    });
+    eventually("the held write", async || b.put_held()).await;
+    let ours = b.document(&id).unwrap()["_rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let generation = ours.split_once('-').unwrap().0.to_string();
+    b.pause_feed(true);
+    c.put_note("Work/B/c.md", "winner\n").await.unwrap();
+    let mut winner = b.document(&id).unwrap();
+    winner["_rev"] = format!("{generation}-00000000").into();
+    b.replace_document(&id, winner);
+    b.redeliver(&id);
+    b.pause_feed(false);
+    eventually("the winner in the mirror", async || {
+        v.read("Work/B/c.md", None, None)
+            .await
+            .is_ok_and(|r| r.content == "winner")
+    })
+    .await;
+    b.pause_feed(true);
+    b.release_put();
+    append.await.unwrap().unwrap();
+    settle().await;
+    assert_eq!(
+        v.read("Work/B/c.md", None, None).await.unwrap().content,
+        "winner"
+    );
+}
+
+/// A note whose chunk is missing is fetched again only when that chunk
+/// changes, not on every chunk change in the vault.
+#[tokio::test]
+async fn unrelated_chunks_do_not_refetch_undecodable_notes() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    c.put_note("seed.md", "x\n").await.unwrap();
+    let seed_chunks = b
+        .list_document_ids(Some("h:"), Some("h:\u{fff0}"), 100)
+        .await
+        .unwrap();
+    c.put_note("broken.md", "broken text\n").await.unwrap();
+    for id in b
+        .list_document_ids(Some("h:"), Some("h:\u{fff0}"), 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|i| !seed_chunks.contains(i))
+    {
+        b.delete_document(&id).await.unwrap();
+    }
+    let v = start(&b, Some(PASS)).await;
+    assert_eq!(v.status().undecodable_notes, 1);
+    let broken = c.doc_id("broken.md");
+    let write = async |i: usize| {
+        let path = format!("n{i}.md");
+        c.put_note(&path, &format!("note {i}\n")).await.unwrap();
+        eventually("the new note", async || {
+            v.read(&path, None, None).await.is_ok()
+        })
+        .await;
+    };
+    // Enough rounds to use up the quick retries.
+    for i in 0..8 {
+        write(i).await;
+    }
+    let fetched = b.fetches(&broken);
+    for i in 8..14 {
+        write(i).await;
+    }
+    assert_eq!(b.fetches(&broken), fetched);
+}
+
+/// Older LiveSync versions publish no settings: whether paths are
+/// obfuscated, and how IDs are derived, is then unknown.
+#[tokio::test]
+async fn an_encrypted_vault_without_published_settings_is_read_only() {
+    let (b, _) = seeded(Some(PASS)).await;
+    b.set_encrypt_setting(None);
+    let v = start(&b, Some(PASS)).await;
+    assert!(matches!(
+        v.create("n.md", "x").await,
+        Err(VaultError::ReadOnly { .. })
+    ));
+    assert!(v.read("Work/B/c.md", None, None).await.is_ok());
+}
+
+/// With path normalisation version 0, a composed and a decomposed spelling
+/// are two documents. Neither is written through the shared name, and
+/// neither hides the other for good.
+#[tokio::test]
+async fn two_unicode_spellings_of_one_name_are_kept_apart() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    c.put_note("Caf\u{e9}.md", "composed\n").await.unwrap();
+    c.put_note("Cafe\u{301}.md", "decomposed\n").await.unwrap();
+    let v = start(&b, Some(PASS)).await;
+    assert_eq!(
+        v.append("Caf\u{e9}.md", "more", None).await.unwrap_err(),
+        VaultError::DuplicatePath
+    );
+    let shown = v.read("Caf\u{e9}.md", None, None).await.unwrap().content;
+    let (gone, kept) = if shown == "composed" {
+        ("Caf\u{e9}.md", "decomposed")
+    } else {
+        ("Cafe\u{301}.md", "composed")
+    };
+    b.soft_delete(&c.doc_id(gone));
+    eventually("the other spelling", async || {
+        v.read("Caf\u{e9}.md", None, None)
+            .await
+            .is_ok_and(|r| r.content == kept)
+    })
+    .await;
+    v.append("Caf\u{e9}.md", "more", None).await.unwrap();
+}
+
+/// LiveSync proves a passphrase with its `syncinfo` document; with nothing
+/// to prove it against, sign-in is refused.
+#[tokio::test]
+async fn a_passphrase_must_be_proven() {
+    let empty = MemoryBackend::encrypted();
+    assert!(matches!(
+        Vault::start(empty.clone(), Some(PASS), options()).await,
+        Err(VaultError::Unsupported { .. })
+    ));
+    let b = MemoryBackend::encrypted_for(PASS);
+    assert!(Vault::start(b.clone(), Some(PASS), options()).await.is_ok());
+    assert_eq!(
+        Vault::start(b.clone(), Some("wrong"), options())
+            .await
+            .err(),
+        Some(VaultError::CredentialsRejected)
+    );
+}
+
+#[tokio::test]
+async fn search_input_is_bounded() {
+    let (b, _) = seeded(Some(PASS)).await;
+    let v = start(&b, Some(PASS)).await;
+    let long = "x".repeat(100_000);
+    assert!(matches!(
+        v.search(&long, None, None).await,
+        Err(VaultError::InvalidArgument(_))
+    ));
+}
+
+#[tokio::test]
+async fn writes_report_the_note_before_and_after() {
+    let backend = MemoryBackend::encrypted();
+    let client = outside(&backend, Some(PASS)).await;
+    client.put_note("log.md", "first\n").await.unwrap();
+    let vault = start(&backend, Some(PASS)).await;
+    let created = vault.create("new.md", "abc").await.unwrap();
+    assert_eq!(created.after.bytes, 3);
+    assert_eq!(created.after.version, version("abc"));
+    backend.pause_feed(true);
+    client.put_note("log.md", "first\nsecond\n").await.unwrap();
+    let appended = vault.append("log.md", "third", None).await.unwrap();
+    assert_eq!(appended.before.version, version("first\nsecond\n"));
+    assert_eq!(appended.before.bytes, 13);
+    assert_eq!(appended.after.bytes, "first\nsecond\n\nthird\n".len());
+}
+
+/// A winning revision this key cannot decrypt is not served from the old
+/// content.
+#[tokio::test]
+async fn a_winner_that_does_not_decrypt_is_not_served_stale() {
+    let (b, c) = seeded(Some(PASS)).await;
+    let v = start(&b, Some(PASS)).await;
+    let id = c.doc_id("Work/B/c.md");
+    let mut doc = b.document(&id).unwrap();
+    let other =
+        livesync_core::LiveSyncCrypto::new("another passphrase", b"saltsaltsaltsalt").unwrap();
+    doc["path"] = format!("/\\:{}", other.encrypt("{}").unwrap()).into();
+    b.replace_document(&id, doc);
+    b.redeliver(&id);
+    eventually("the note to go", async || {
+        v.read("Work/B/c.md", None, None).await == Err(VaultError::NotFound)
+    })
+    .await;
+    assert_eq!(v.status().undecodable_notes, 1);
+}
+
+/// A caller waiting for the first load learns at once that CouchDB refused
+/// the credentials during it, rather than after the ready timeout.
+#[tokio::test]
+async fn a_refusal_during_the_first_load_ends_the_wait() {
+    let (b, _) = seeded(Some(PASS)).await;
+    let v = Vault::start(b.clone(), Some(PASS), options())
+        .await
+        .unwrap();
+    b.hold_next_bulk_get();
+    eventually("the load's fetch", async || b.bulk_get_held()).await;
+    assert!(!v.ready());
+    let read = tokio::spawn({
+        let v = v.clone();
+        async move { v.read("Work/B/c.md", None, None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    b.set_unauthorized(true);
+    b.release_bulk_get();
+    let started = Instant::now();
+    assert_eq!(
+        read.await.unwrap().unwrap_err(),
+        VaultError::CredentialsRejected
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

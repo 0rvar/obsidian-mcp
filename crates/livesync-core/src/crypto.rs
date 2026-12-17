@@ -72,14 +72,10 @@ impl LiveSyncCrypto {
         } else if data.starts_with('[') && data.ends_with(']') {
             self.decrypt_v1(data)
         } else {
-            // Maybe it's HKDF without prefix? Try it
-            tracing::trace!("Trying HKDF without prefix");
-            match self.decrypt_hkdf(data) {
-                Ok(result) => Ok(result),
-                Err(_) => Err(LiveSyncError::Decryption(
-                    "Unknown encryption format".to_string(),
-                )),
-            }
+            // LiveSync refuses data without a known prefix as well.
+            Err(LiveSyncError::Decryption(
+                "Unknown encryption format".to_string(),
+            ))
         }
     }
 

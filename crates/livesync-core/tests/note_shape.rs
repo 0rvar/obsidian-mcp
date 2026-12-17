@@ -23,7 +23,7 @@
 use async_trait::async_trait;
 use livesync_core::{
     content_hash, ChangesPage, LiveSyncClient, LiveSyncCrypto, LiveSyncError, LiveSyncSettings,
-    RemoteSettings, SyncBackend, WriteCondition,
+    RemoteSettings, SyncBackend, TweakValues, WriteCondition,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -40,9 +40,13 @@ enum Error {
     Conflict,
 }
 
+/// Documents and a revision counter; ids whose next read is hidden; the
+/// remote settings; and a log of settings reads and document writes.
 #[derive(Clone, Default)]
 struct Backend(
     Arc<Mutex<(HashMap<String, Value>, u64)>>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Option<RemoteSettings>>>,
     Arc<Mutex<Vec<String>>>,
 );
 
@@ -64,7 +68,8 @@ impl SyncBackend for Backend {
         matches!(e, Error::Conflict)
     }
     async fn get_remote_settings(&self) -> Result<RemoteSettings, Error> {
-        unreachable!()
+        self.3.lock().unwrap().push("settings".into());
+        Ok(self.2.lock().unwrap().clone().expect("remote settings"))
     }
     async fn list_note_documents(&self) -> Result<Vec<Value>, Error> {
         unreachable!()
@@ -96,6 +101,7 @@ impl SyncBackend for Backend {
             return Err(Error::Conflict);
         }
         s.1 += 1;
+        self.3.lock().unwrap().push(format!("put {id}"));
         doc["_rev"] = format!("{}-x", s.1).into();
         s.0.insert(id.into(), doc);
         Ok(())
@@ -374,17 +380,29 @@ async fn creating_over_a_soft_deleted_note_undeletes_it_on_its_revision() {
             .await,
         Err(LiveSyncError::PreconditionFailed(_))
     ));
-    // A write at a known document ID uses that ID, whatever the path derives.
+    // A conditional write names the spelling it read; another spelling is a
+    // rename it has not seen.
+    assert!(matches!(
+        client
+            .put_note_at(
+                &id,
+                "D.md",
+                "by id\n",
+                WriteCondition::ContentHash(&content_hash("new\n"))
+            )
+            .await,
+        Err(LiveSyncError::PreconditionFailed(_))
+    ));
     client
         .put_note_at(
             &id,
-            "D.md",
+            "d.md",
             "by id\n",
             WriteCondition::ContentHash(&content_hash("new\n")),
         )
         .await
         .unwrap();
-    assert_eq!(meta(&backend.0.lock().unwrap().0[&id])["path"], "D.md");
+    assert_eq!(client.get_note("d.md").await.unwrap(), "by id\n");
 }
 
 /// LiveSync encrypts a note's Eden map as one value under
@@ -450,4 +468,243 @@ async fn an_existing_chunk_is_reused_only_when_it_holds_the_same_text() {
         .0
         .get(&client.doc_id("c.md"))
         .is_none());
+}
+
+fn remote(salt: &str, tweaks: TweakValues, locked: bool) -> RemoteSettings {
+    RemoteSettings {
+        pbkdf2salt: salt.into(),
+        protocol_version: None,
+        tweak_values: TweakValues {
+            encrypt: Some(true),
+            use_path_obfuscation: Some(true),
+            ..tweaks
+        },
+        locked,
+    }
+}
+
+/// A client opened from the database's own settings, as the vault opens it.
+fn opened(tweaks: TweakValues) -> (LiveSyncClient<Backend>, Backend) {
+    let backend = Backend::default();
+    let settings = remote(SALT, tweaks, false);
+    *backend.2.lock().unwrap() = Some(settings.clone());
+    let client =
+        LiveSyncClient::from_remote_settings(backend.clone(), Some(PASS), &settings).unwrap();
+    (client, backend)
+}
+
+fn first_chunk(client: &LiveSyncClient<Backend>, backend: &Backend, path: &str) -> String {
+    meta(&backend.0.lock().unwrap().0[&client.doc_id(path)])["children"][0]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// LiveSync's strict E2EE reader refuses a chunk without `e_: true` and
+/// one whose data lacks the `%=` prefix (encryption.policy.ts,
+/// encryption.ts), so neither may be reused by a new note.
+#[tokio::test]
+async fn an_unmarked_or_unprefixed_chunk_is_not_reused() {
+    let (client, backend) = encrypted();
+    client.put_note("a.md", "shared text\n").await.unwrap();
+    let chunk = first_chunk(&client, &backend, "a.md");
+    backend
+        .0
+        .lock()
+        .unwrap()
+        .0
+        .get_mut(&chunk)
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("e_");
+    assert!(matches!(
+        client.put_note("b.md", "shared text\n").await,
+        Err(LiveSyncError::ChunkCollision(_))
+    ));
+    {
+        let mut s = backend.0.lock().unwrap();
+        let doc = s.0.get_mut(&chunk).unwrap();
+        doc["e_"] = true.into();
+        let data = doc["data"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("%=")
+            .unwrap()
+            .to_string();
+        doc["data"] = data.into();
+    }
+    assert!(matches!(
+        client.put_note("c.md", "shared text\n").await,
+        Err(LiveSyncError::ChunkCollision(_))
+    ));
+    assert!(
+        client.get_note("a.md").await.is_err(),
+        "prefix-less chunk data was decrypted"
+    );
+}
+
+fn plugin_binary_note(
+    client: &LiveSyncClient<Backend>,
+    backend: &Backend,
+    path: &str,
+    bytes: &[u8],
+) -> Value {
+    use base64::Engine;
+    let crypto = crypto();
+    let chunk_id = "h:+plugin0001".to_string();
+    let meta = json!({"path": path, "mtime": 1000, "ctime": 500, "size": bytes.len(), "children": [chunk_id]});
+    let note = json!({
+        "_id": client.doc_id(path),
+        "_rev": "1-p",
+        "path": format!("/\\:{}", crypto.encrypt(&meta.to_string()).unwrap()),
+        "mtime": 0, "ctime": 0, "size": 0,
+        "type": "newnote",
+        "children": [],
+        "eden": {},
+    });
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let chunk = json!({"_id": chunk_id, "_rev": "1-c", "type": "leaf", "data": crypto.encrypt(&b64).unwrap(), "e_": true});
+    let mut s = backend.0.lock().unwrap();
+    s.0.insert(chunk_id, chunk);
+    s.0.insert(client.doc_id(path), note.clone());
+    note
+}
+
+/// LiveSync stores a file it reads as binary as `newnote` with base64
+/// chunks; only this crate's earlier writer (marked by `data` or `e_` on
+/// the note document) stored raw text under that type.
+#[tokio::test]
+async fn a_plugin_binary_note_is_decoded_from_base64() {
+    let (client, backend) = encrypted();
+    let note = plugin_binary_note(&client, &backend, "bin.md", b"hello\n");
+    assert_eq!(client.get_note("bin.md").await.unwrap(), "hello\n");
+    let decoded = client
+        .decode_note_documents(&[note], &|_| true)
+        .await
+        .unwrap();
+    let doc = decoded.into_iter().next().unwrap().unwrap().unwrap();
+    assert_eq!(doc.content.as_deref(), Some("hello\n"));
+
+    let note = plugin_binary_note(&client, &backend, "raw.md", &[0xff, 0xfe, 0]);
+    assert!(client.get_note("raw.md").await.is_err());
+    let decoded = client
+        .decode_note_documents(&[note], &|_| true)
+        .await
+        .unwrap();
+    assert!(decoded.into_iter().next().unwrap().is_err());
+}
+
+/// LiveSync refuses to write over a legacy inline document (`type`
+/// `notes`), EntryManagerImpls.ts L350-358.
+#[tokio::test]
+async fn a_legacy_inline_document_is_never_overwritten() {
+    let (client, backend) = encrypted();
+    let id = client.doc_id("old.md");
+    let old =
+        json!({"_id": id, "_rev": "1-old", "path": "old.md", "type": "notes", "data": "inline"});
+    backend.0.lock().unwrap().0.insert(id.clone(), old.clone());
+    assert!(client.put_note("old.md", "new\n").await.is_err());
+    let mut deleted = old.clone();
+    deleted["deleted"] = true.into();
+    backend
+        .0
+        .lock()
+        .unwrap()
+        .0
+        .insert(id.clone(), deleted.clone());
+    assert!(client
+        .put_note_conditional("old.md", "new\n", WriteCondition::MissingOrDeleted)
+        .await
+        .is_err());
+    assert_eq!(backend.0.lock().unwrap().0[&id], deleted);
+}
+
+/// LiveSync marks compressed data with `\u{e}LZ\u{1d}` and raw DEFLATE in
+/// base64 (pouchdb/compress.ts); it reads it after decrypting
+/// (diagnostics/couchdb.ts L108). The vector is `zlib.deflateRawSync`.
+#[tokio::test]
+async fn compressed_chunks_are_inflated() {
+    const DEFLATED: &str = "y0jNyclXSM7PLShKLS5OTeECAA==";
+    let (client, backend) = encrypted();
+    client.put_note("c.md", "placeholder\n").await.unwrap();
+    let chunk = first_chunk(&client, &backend, "c.md");
+    let marked = format!("\u{e}LZ\u{1d}{DEFLATED}");
+    backend.0.lock().unwrap().0.get_mut(&chunk).unwrap()["data"] =
+        crypto().encrypt(&marked).unwrap().into();
+    assert_eq!(client.get_note("c.md").await.unwrap(), "hello compressed\n");
+}
+
+/// A case-only rename keeps the document ID; an edit made against the old
+/// spelling must not write it back.
+#[tokio::test]
+async fn an_edit_against_an_old_spelling_does_not_undo_a_rename() {
+    let (client, backend) = encrypted();
+    client.put_note("Plan.md", "a\n").await.unwrap();
+    client.put_note("plan.md", "a\n").await.unwrap();
+    let result = client
+        .put_note_conditional(
+            "Plan.md",
+            "b\n",
+            WriteCondition::ContentHash(&content_hash("a\n")),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(LiveSyncError::PreconditionFailed(_))),
+        "{result:?}"
+    );
+    let doc = backend.0.lock().unwrap().0[&client.doc_id("plan.md")].clone();
+    assert_eq!(meta(&doc)["path"], "plan.md");
+}
+
+#[tokio::test]
+async fn the_core_writer_refuses_settings_it_does_not_write() {
+    let (client, backend) = opened(TweakValues {
+        handle_filename_case_sensitive: Some(true),
+        ..Default::default()
+    });
+    assert!(client.put_note("a.md", "x\n").await.is_err());
+    assert!(backend.0.lock().unwrap().0.is_empty());
+}
+
+/// The salt and lock are read again after the chunks and right before the
+/// note document, so a rebuild during the write leaves no note encrypted
+/// with the old key.
+#[tokio::test]
+async fn the_salt_and_lock_are_checked_right_before_the_note_is_written() {
+    let (client, backend) = opened(TweakValues::default());
+    client.put_note("a.md", "first\n").await.unwrap();
+    let log = backend.3.lock().unwrap().clone();
+    let note_put = log.iter().position(|e| e.starts_with("put f:")).unwrap();
+    let last_chunk = log.iter().rposition(|e| e.starts_with("put h:")).unwrap();
+    assert_eq!(log[note_put - 1], "settings", "{log:?}");
+    assert!(last_chunk < note_put - 1, "{log:?}");
+
+    *backend.2.lock().unwrap() = Some(remote(
+        "b3RoZXJzYWx0b3RoZXJzYQ==",
+        TweakValues::default(),
+        false,
+    ));
+    assert!(matches!(
+        client.put_note("b.md", "second\n").await,
+        Err(LiveSyncError::DatabaseRebuilt)
+    ));
+    assert!(!backend
+        .0
+        .lock()
+        .unwrap()
+        .0
+        .contains_key(&client.doc_id("b.md")));
+
+    *backend.2.lock().unwrap() = Some(remote(SALT, TweakValues::default(), true));
+    assert!(matches!(
+        client.put_note("c.md", "third\n").await,
+        Err(LiveSyncError::WritesBlocked(_))
+    ));
+    assert!(!backend
+        .0
+        .lock()
+        .unwrap()
+        .0
+        .contains_key(&client.doc_id("c.md")));
 }

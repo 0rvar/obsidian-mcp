@@ -153,6 +153,7 @@ pub fn split_v2_with_file_type(
 
         if target_end >= file_len {
             chunks.push(content[start..].to_string());
+            start = file_len;
             break;
         }
 
@@ -282,6 +283,14 @@ fn find_nearest_code_fence(fences: &[usize], min_pos: usize, max_pos: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_pieces_rebuild_a_note_of_exactly_the_piece_limit() {
+        let content = "x".repeat(10 * MAX_ITEMS);
+        let pieces = split_v2(&content, 10);
+        assert_eq!(pieces.len(), MAX_ITEMS);
+        assert_eq!(pieces.concat(), content);
+    }
 
     #[test]
     fn test_split_fixed_empty() {

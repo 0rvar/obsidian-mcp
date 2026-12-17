@@ -41,8 +41,8 @@ fn fold(source: &str) -> Folded {
 
 /// The query's distinct terms, lowercased, in order: quoted phrases kept
 /// whole, everything else split on whitespace. An unterminated quote runs
-/// to the end.
-pub fn parse_query(query: &str) -> Vec<String> {
+/// to the end. Parsing stops once `limit` terms are found.
+pub fn parse_query(query: &str, limit: usize) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
     for term in query
         .split('"')
@@ -59,6 +59,9 @@ pub fn parse_query(query: &str) -> Vec<String> {
     {
         if !terms.contains(&term) {
             terms.push(term);
+            if terms.len() >= limit {
+                break;
+            }
         }
     }
     terms
@@ -167,10 +170,10 @@ mod tests {
     #[test]
     fn queries_split_on_whitespace_and_keep_quoted_phrases() {
         assert_eq!(
-            parse_query(r#"  Foo "Bar Baz"  qux"unterminated phrase"#),
+            parse_query(r#"  Foo "Bar Baz"  qux"unterminated phrase"#, usize::MAX),
             ["foo", "bar baz", "qux", "unterminated phrase"]
         );
-        assert!(parse_query(r#" "" "#).is_empty());
+        assert!(parse_query(r#" "" "#, usize::MAX).is_empty());
     }
 
     #[test]

@@ -48,6 +48,82 @@ pub struct LiveSyncClient<B: SyncBackend> {
     passphrase: Option<String>,
     hash_manager: HashManager,
     settings: LiveSyncSettings,
+    /// The salt the database published when this client was opened from
+    /// its settings. Every write reads the settings again right before the
+    /// note document and stops if the salt changed or writing is blocked.
+    opened_salt: Option<String>,
+    /// Why the settings this client was opened with forbid writing.
+    write_block: Option<String>,
+}
+
+/// How a note's stored pieces hold its text once decrypted.
+#[derive(Clone, Copy)]
+enum PieceEncoding {
+    /// The text itself (`plain`, and `newnote` from this crate's earlier
+    /// writer).
+    Text,
+    /// Base64 of the file's bytes (`newnote`, LiveSync's binary type).
+    Base64,
+}
+
+/// LiveSync's marker for compressed data (`pouchdb/compress.ts`
+/// `MARK_SHIFT_COMPRESSED`): raw DEFLATE in base64 follows, after a `~`
+/// when the original was itself base64.
+const COMPRESSED_MARK: &str = "\u{e}LZ\u{1d}";
+
+/// The most bytes one compressed piece may inflate to.
+const MAX_INFLATED_BYTES: usize = 64 << 20;
+
+/// Why LiveSync settings forbid this crate from writing, or `None`:
+///
+/// - the milestone is locked (a device is rebuilding the database);
+/// - file names are case-sensitive, or document IDs are derived with a
+///   separate key (`idDerivationVersion` other than 0), either of which
+///   gives a note a different ID than this crate derives;
+/// - a path normalisation newer than version 1;
+/// - an encrypted vault using an E2EE algorithm other than V2.
+pub fn write_block(settings: &RemoteSettings, encrypted: bool) -> Option<String> {
+    let tweaks = &settings.tweak_values;
+    let reason = if settings.locked {
+        "a LiveSync device is rebuilding the database (it is locked)"
+    } else if tweaks.handle_filename_case_sensitive == Some(true) {
+        "the vault treats file names as case-sensitive"
+    } else if tweaks.id_derivation_version.is_some_and(|v| v != 0) {
+        "the vault derives document IDs with a separate key"
+    } else if tweaks.path_normalization_version.is_some_and(|v| v > 1) {
+        "the vault uses an unknown path normalisation"
+    } else if encrypted && tweaks.e2ee_algorithm.as_deref().is_some_and(|a| a != "v2") {
+        "the vault uses an end-to-end encryption format other than V2"
+    } else {
+        return None;
+    };
+    Some(reason.to_owned())
+}
+
+/// `data` with LiveSync's compression undone, if it is marked compressed.
+fn inflate_marked(data: String) -> Result<String> {
+    let Some(packed) = data.strip_prefix(COMPRESSED_MARK) else {
+        return Ok(data);
+    };
+    let (was_base64, packed) = match packed.strip_prefix('~') {
+        Some(rest) => (true, rest),
+        None => (false, packed),
+    };
+    if packed.is_empty() {
+        return Ok(String::new());
+    }
+    let deflated = BASE64
+        .decode(packed)
+        .map_err(|e| LiveSyncError::Encoding(format!("compressed data is not base64: {e}")))?;
+    let bytes = miniz_oxide::inflate::decompress_to_vec_with_limit(&deflated, MAX_INFLATED_BYTES)
+        .map_err(|e| {
+        LiveSyncError::Encoding(format!("compressed data does not inflate: {e:?}"))
+    })?;
+    if was_base64 {
+        Ok(BASE64.encode(bytes))
+    } else {
+        String::from_utf8(bytes).map_err(|e| LiveSyncError::Encoding(e.to_string()))
+    }
 }
 
 impl<B: SyncBackend> LiveSyncClient<B> {
@@ -124,6 +200,8 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             passphrase: passphrase.map(String::from),
             hash_manager,
             settings,
+            opened_salt: Some(remote_settings.pbkdf2salt.clone()),
+            write_block: write_block(remote_settings, encrypted),
         })
     }
 
@@ -158,6 +236,8 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             passphrase: passphrase.map(String::from),
             hash_manager,
             settings,
+            opened_salt: None,
+            write_block: None,
         })
     }
 
@@ -267,7 +347,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                     if p.note.data.is_empty() {
                         String::new()
                     } else {
-                        self.decode_piece(&p.note.data, &p.note.doc_type)?
+                        self.decode_piece(&p.note.data, self.piece_encoding(&p.note))?
                     }
                 } else {
                     let eden = self.eden_texts(&p.note)?;
@@ -279,7 +359,9 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                                 let data = chunks
                                     .get(id)
                                     .ok_or_else(|| LiveSyncError::MissingChunk(id.clone()))?;
-                                combined.push_str(&self.decode_piece(data, &p.note.doc_type)?);
+                                combined.push_str(
+                                    &self.decode_piece(data, self.piece_encoding(&p.note))?,
+                                );
                             }
                         }
                     }
@@ -301,18 +383,20 @@ impl<B: SyncBackend> LiveSyncClient<B> {
     /// Whether the configured passphrase decrypts `doc`: `None` when the
     /// client has no passphrase or the document holds nothing encrypted
     /// (an internal document, a plaintext note), so it proves nothing.
+    /// Besides notes and chunks, LiveSync's `syncinfo` document (random
+    /// letters encrypted like a chunk, which LiveSync's negotiation creates
+    /// to test the passphrase, `pouchdb/negotiation.ts` `checkSyncInfo`)
+    /// is evidence.
     pub fn check_passphrase(&self, doc: &serde_json::Value) -> Option<bool> {
-        self.crypto.as_ref()?;
+        let crypto = self.crypto.as_ref()?;
         let text = |key: &str| doc.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        let marked = doc.get("e_").and_then(|v| v.as_bool()) == Some(true);
         match text("type") {
             "newnote" | "plain" if text("path").starts_with(OBFUSCATED_PATH_PREFIX) => {
                 Some(self.decrypt_path_meta(text("path")).is_ok())
             }
-            "leaf"
-                if doc.get("e_").and_then(|v| v.as_bool()) == Some(true)
-                    && !text("data").is_empty() =>
-            {
-                Some(self.decode_content(text("data")).is_ok())
+            "leaf" | "syncinfo" if marked && !text("data").is_empty() => {
+                Some(crypto.decrypt(text("data")).is_ok())
             }
             _ => None,
         }
@@ -401,7 +485,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             let description = if note.data.is_empty() {
                 None
             } else {
-                match self.decode_piece(&note.data, &note.doc_type) {
+                match self.decode_piece(&note.data, self.piece_encoding(&note)) {
                     Ok(content) => get_description(&content),
                     Err(_) => {
                         decrypt_errors += 1;
@@ -456,7 +540,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                     }
                 };
 
-                match self.decode_piece(&data, &note.doc_type) {
+                match self.decode_piece(&data, self.piece_encoding(&note)) {
                     Ok(chunk_content) => content.push_str(&chunk_content),
                     Err(_) => {
                         had_error = true;
@@ -632,12 +716,23 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         condition: WriteCondition<'_>,
         chunking: &crate::chunking::ChunkingConfig,
     ) -> Result<Option<String>> {
+        if let Some(reason) = &self.write_block {
+            return Err(LiveSyncError::WritesBlocked(reason.clone()));
+        }
         let now = chrono::Utc::now().timestamp_millis();
         let size = content.len() as i64;
         let encrypted = self.crypto.is_some();
 
         let (existing_rev, ctime) = match self.backend.get_document(doc_id).await {
             Ok(doc) => {
+                // LiveSync never writes over a legacy inline document
+                // (`type` `notes` or absent) either.
+                let doc_type = doc.get("type").and_then(|t| t.as_str());
+                if !matches!(doc_type, Some("plain" | "newnote")) {
+                    return Err(LiveSyncError::UnsupportedDocument(
+                        doc_type.unwrap_or("untyped").to_owned(),
+                    ));
+                }
                 let note: LiveSyncNote = serde_json::from_value(doc)?;
                 let deleted = note.deleted;
                 match condition {
@@ -660,6 +755,18 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                         if deleted {
                             return Err(LiveSyncError::PreconditionFailed(
                                 "Note was deleted".into(),
+                            ));
+                        }
+                        // A case-only rename keeps the ID; writing the old
+                        // spelling back would undo it.
+                        let stored_path = if note.is_path_obfuscated() {
+                            self.decrypt_path_meta(&note.path)?.path
+                        } else {
+                            note.path.clone()
+                        };
+                        if stored_path != path {
+                            return Err(LiveSyncError::PreconditionFailed(
+                                "Note was renamed; read it again before writing".into(),
                             ));
                         }
                         let current = self.get_note_content(&note).await?;
@@ -697,8 +804,14 @@ impl<B: SyncBackend> LiveSyncClient<B> {
 
         // Chunks go first, so a reader never sees a note whose chunks are
         // missing because of this write.
+        let pieces = split_content(content, chunking);
+        if pieces.concat() != content {
+            return Err(LiveSyncError::Encoding(
+                "the note's pieces do not rebuild its text".into(),
+            ));
+        }
         let mut children = Vec::new();
-        for piece in split_content(content, chunking) {
+        for piece in pieces {
             if piece.is_empty() {
                 continue;
             }
@@ -730,6 +843,21 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         };
         if let Some(rev) = &existing_rev {
             note["_rev"] = serde_json::json!(rev);
+        }
+        // Read uncached right before the note document: a rebuild while the
+        // chunks were stored makes this note unreadable to every device.
+        if let Some(salt) = &self.opened_salt {
+            let fresh = self
+                .backend
+                .get_remote_settings()
+                .await
+                .map_err(|e| LiveSyncError::Backend(Box::new(e)))?;
+            if encrypted && fresh.pbkdf2salt != *salt {
+                return Err(LiveSyncError::DatabaseRebuilt);
+            }
+            if let Some(reason) = write_block(&fresh, encrypted) {
+                return Err(LiveSyncError::WritesBlocked(reason));
+            }
         }
         self.backend
             .put_document_rev(doc_id, existing_rev.as_deref(), note)
@@ -799,8 +927,14 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             return Ok(false);
         }
         let stored = existing.get("data").and_then(|d| d.as_str()).unwrap_or("");
-        match self.decode_piece(stored, "plain") {
-            Ok(stored) if stored == text => Ok(true),
+        // Only a chunk LiveSync's strict reader accepts is trusted: a leaf,
+        // and under E2EE marked `e_: true` with `%=` (HKDF) data.
+        let trusted = existing.get("type").and_then(|t| t.as_str()) == Some("leaf")
+            && (self.crypto.is_none()
+                || (existing.get("e_").and_then(|v| v.as_bool()) == Some(true)
+                    && stored.starts_with("%=")));
+        match self.decode_piece(stored, PieceEncoding::Text) {
+            Ok(stored) if trusted && stored == text => Ok(true),
             _ => Err(LiveSyncError::ChunkCollision(chunk_id.to_string())),
         }
     }
@@ -905,47 +1039,45 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 };
                 let inner: HashMap<String, crate::eden::EdenChunk> =
                     serde_json::from_str(&crypto.decrypt(&chunk.data)?)?;
+                let encoding = self.piece_encoding(note);
                 for (inner_id, inner_chunk) in inner {
-                    let text = if note.doc_type == "plain" {
-                        inner_chunk.data
-                    } else {
-                        String::from_utf8(BASE64.decode(&inner_chunk.data).map_err(|e| {
-                            LiveSyncError::Decryption(format!("eden chunk is not base64: {e}"))
-                        })?)
-                        .map_err(|e| LiveSyncError::Decryption(e.to_string()))?
-                    };
-                    texts.insert(inner_id, text);
+                    texts.insert(inner_id, finish_piece(inner_chunk.data, encoding)?);
                 }
             } else if id != "h:++encrypted" {
-                texts.insert(id.clone(), self.decode_piece(&chunk.data, &note.doc_type)?);
+                texts.insert(
+                    id.clone(),
+                    self.decode_piece(&chunk.data, self.piece_encoding(note))?,
+                );
             }
         }
         Ok(texts)
     }
 
-    /// Decode one stored piece of a note: decrypted under E2EE; otherwise raw
-    /// text for a `plain` note and base64 for anything else (`newnote`
-    /// and inline `data`), as LiveSync reads them. Under E2EE the decrypted
-    /// text is taken as is whatever the type, because this crate's earlier
-    /// writer stored markdown as `newnote` with raw-text chunks.
-    fn decode_piece(&self, data: &str, doc_type: &str) -> Result<String> {
-        if self.crypto.is_none() && doc_type == "plain" {
-            return Ok(data.to_string());
+    /// How `note`'s pieces hold its text. LiveSync stores text as
+    /// `plain` and binary as `newnote` (base64); this crate's earlier
+    /// writer stored markdown as `newnote` with raw text, and marked the
+    /// note document with `e_` or a `data` key, which LiveSync never puts
+    /// on a chunked note.
+    fn piece_encoding(&self, note: &LiveSyncNote) -> PieceEncoding {
+        let old_writer = self.crypto.is_some() && (note.encrypted || !note.data.is_empty());
+        if note.doc_type == "plain" || old_writer {
+            PieceEncoding::Text
+        } else {
+            PieceEncoding::Base64
         }
-        self.decode_content(data)
     }
 
-    /// Decode content - decrypts if crypto is configured, otherwise base64 decodes.
-    fn decode_content(&self, data: &str) -> Result<String> {
-        if let Some(crypto) = &self.crypto {
-            crypto.decrypt(data)
-        } else {
-            // Plaintext mode - decode base64
-            let bytes = BASE64
-                .decode(data)
-                .map_err(|e| LiveSyncError::Encoding(e.to_string()))?;
-            String::from_utf8(bytes).map_err(|e| LiveSyncError::Encoding(e.to_string()))
-        }
+    /// Decode one stored piece of a note as LiveSync reads it: compression
+    /// undone (before and after decrypting, wherever its marker is),
+    /// decrypted under E2EE, and base64 decoded for a binary note, whose
+    /// bytes must then be UTF-8.
+    fn decode_piece(&self, data: &str, encoding: PieceEncoding) -> Result<String> {
+        let data = inflate_marked(data.to_owned())?;
+        let text = match &self.crypto {
+            Some(crypto) => crypto.decrypt(&data)?,
+            None => data,
+        };
+        finish_piece(text, encoding)
     }
 
     /// Get decoded content from note (handles chunks, Eden storage, and encryption).
@@ -966,7 +1098,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             if note.data.is_empty() {
                 return Ok(String::new());
             }
-            self.decode_piece(&note.data, &note.doc_type)?
+            self.decode_piece(&note.data, self.piece_encoding(note))?
         } else {
             // Chunked document - check Eden storage first, then fetch from backend
             let eden_storage = EdenStorage::from_json(&note.eden);
@@ -984,7 +1116,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                     continue;
                 }
                 let chunk = self.get_chunk(chunk_id).await?;
-                combined.push_str(&self.decode_piece(&chunk.data, &note.doc_type)?);
+                combined.push_str(&self.decode_piece(&chunk.data, self.piece_encoding(note))?);
             }
             combined
         };
@@ -1031,6 +1163,21 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             }
         }
         Ok(result)
+    }
+}
+
+/// A decrypted piece as text: inflated if marked compressed, and decoded
+/// from base64 for a binary note.
+fn finish_piece(text: String, encoding: PieceEncoding) -> Result<String> {
+    let text = inflate_marked(text)?;
+    match encoding {
+        PieceEncoding::Text => Ok(text),
+        PieceEncoding::Base64 => {
+            let bytes = BASE64
+                .decode(&text)
+                .map_err(|e| LiveSyncError::Encoding(format!("binary piece is not base64: {e}")))?;
+            String::from_utf8(bytes).map_err(|e| LiveSyncError::Encoding(e.to_string()))
+        }
     }
 }
 

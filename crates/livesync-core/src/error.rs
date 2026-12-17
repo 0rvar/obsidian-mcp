@@ -23,6 +23,15 @@ pub enum LiveSyncError {
     #[error("Chunk {0} of a note is missing")]
     MissingChunk(String),
 
+    #[error("The remote database was rebuilt since this client opened it")]
+    DatabaseRebuilt,
+
+    #[error("Writing is refused: {0}")]
+    WritesBlocked(String),
+
+    #[error("The document is in a format this crate does not write over: {0}")]
+    UnsupportedDocument(String),
+
     #[error("Missing PBKDF2 salt - sync parameters not found")]
     MissingPbkdf2Salt,
 

@@ -160,13 +160,11 @@ impl SyncBackend for CouchDbBackend {
     }
 
     fn is_unauthorized(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            CouchDbError::Http {
-                status: 401 | 403,
-                ..
-            }
-        )
+        matches!(error, CouchDbError::Http { status: 401, .. })
+    }
+
+    fn is_forbidden(error: &Self::Error) -> bool {
+        matches!(error, CouchDbError::Http { status: 403, .. })
     }
 
     async fn get_remote_settings(&self) -> Result<RemoteSettings, Self::Error> {
@@ -295,8 +293,22 @@ impl SyncBackend for CouchDbBackend {
         }
 
         let all_docs: serde_json::Value = response.json().await?;
+        let malformed = |what: &str| CouchDbError::Http {
+            status: 502,
+            body: format!("malformed _all_docs answer: {what}"),
+        };
+        // Every key gets a row; a missing one must not read as a document
+        // that is gone.
+        let rows = all_docs["rows"]
+            .as_array()
+            .ok_or_else(|| malformed("no rows"))?;
+        let answered: std::collections::HashSet<&str> =
+            rows.iter().filter_map(|row| row["key"].as_str()).collect();
+        if doc_ids.iter().any(|id| !answered.contains(id.as_str())) {
+            return Err(malformed("a requested key has no row"));
+        }
         let mut result = HashMap::new();
-        for row in all_docs["rows"].as_array().into_iter().flatten() {
+        for row in rows {
             match row.get("error").and_then(|e| e.as_str()) {
                 Some("not_found") => continue,
                 Some(error) => {

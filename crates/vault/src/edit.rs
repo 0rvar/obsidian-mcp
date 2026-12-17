@@ -137,29 +137,38 @@ pub fn apply_edits(content: &str, edits: &[Edit]) -> Result<Applied> {
                 "the edit at index {index} has identical old_string and new_string"
             )));
         }
-        let found = overlapping_matches(&text, old, MAX_REPLACEMENTS + 1);
-        if found.is_empty() {
+        // Two overlapping finds decide uniqueness; anything more uses the
+        // non-overlapping scan, which stays linear however the old string
+        // overlaps itself.
+        let first = overlapping_matches(&text, old, 2);
+        if first.is_empty() {
             return Err(VaultError::NoMatch { edit_index: index });
         }
-        if found.len() > 1 && !edit.replace_all {
-            let index_of = LineIndex::new(&text);
-            let mut lines: Vec<usize> = found.iter().map(|&at| index_of.line_of(at)).collect();
-            lines.dedup();
-            lines.truncate(MAX_AMBIGUOUS_LINES);
-            return Err(VaultError::AmbiguousMatch {
-                edit_index: index,
-                count: found.len(),
-                lines,
-            });
-        }
-        // replace_all replaces non-overlapping matches, left to right.
-        let positions: Vec<usize> = if found.len() == 1 {
-            found
+        let positions: Vec<usize> = if first.len() == 1 {
+            first
         } else {
-            text.match_indices(old)
+            // replace_all replaces non-overlapping matches, left to right.
+            let spread: Vec<usize> = text
+                .match_indices(old)
                 .map(|(at, _)| at)
                 .take(MAX_REPLACEMENTS + 1)
-                .collect()
+                .collect();
+            if !edit.replace_all {
+                let mut found = spread;
+                found.extend(first);
+                found.sort_unstable();
+                found.dedup();
+                let index_of = LineIndex::new(&text);
+                let mut lines: Vec<usize> = found.iter().map(|&at| index_of.line_of(at)).collect();
+                lines.dedup();
+                lines.truncate(MAX_AMBIGUOUS_LINES);
+                return Err(VaultError::AmbiguousMatch {
+                    edit_index: index,
+                    count: found.len(),
+                    lines,
+                });
+            }
+            spread
         };
         if total + positions.len() > MAX_REPLACEMENTS {
             return Err(too_many());
@@ -348,6 +357,33 @@ pub fn append(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long repeated passage with a long anchor that overlaps itself.
+    #[test]
+    fn overlapping_anchors_are_found_in_bounded_time() {
+        let text = "a".repeat(250_000);
+        let edits = [Edit {
+            old_string: "a".repeat(125_000),
+            new_string: "b".into(),
+            replace_all: true,
+        }];
+        let started = std::time::Instant::now();
+        let (edited, replacements, _) = apply_edits(&text, &edits).unwrap();
+        assert_eq!((edited.as_str(), replacements), ("bb", 2));
+        let unique = [Edit {
+            replace_all: false,
+            ..edits[0].clone()
+        }];
+        assert!(matches!(
+            apply_edits(&text, &unique),
+            Err(VaultError::AmbiguousMatch { .. })
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     fn edit(old: &str, new: &str, all: bool) -> Edit {
         Edit {

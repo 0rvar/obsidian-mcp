@@ -27,6 +27,13 @@ pub trait SyncBackend: Send + Sync {
         false
     }
 
+    /// Whether the store refused this one request for the credentials it
+    /// accepted (CouchDB's 403: no access to the database, or a write that
+    /// a validation function rejected).
+    fn is_forbidden(_error: &Self::Error) -> bool {
+        false
+    }
+
     /// Fetch unified remote settings (sync params + tweak values from milestone).
     async fn get_remote_settings(&self) -> Result<RemoteSettings, Self::Error>;
 

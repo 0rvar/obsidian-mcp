@@ -60,6 +60,15 @@ pub enum VaultError {
 
     #[error("The vault's database could not be reached. Try again shortly, and tell the user if it keeps failing.")]
     Unavailable,
+
+    #[error("The vault's database was rebuilt in Obsidian since this session signed in, so nothing here is current. Ask the user to sign in again.")]
+    Rebuilt,
+
+    #[error("The vault's database refused this change for the signed-in user, who may only have read access. Reading and searching work; tell the user.")]
+    WriteForbidden,
+
+    #[error("Two notes in the vault have this name, spelled with different Unicode forms of the same characters, so it is unclear which one is meant. Tell the user to rename one of them in Obsidian.")]
+    DuplicatePath,
 }
 
 fn join_lines(lines: &[usize]) -> String {

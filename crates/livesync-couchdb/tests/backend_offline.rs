@@ -157,8 +157,12 @@ async fn conflicts_and_refused_credentials_are_classified() {
     };
     assert!(CouchDbBackend::is_conflict(&http(409)));
     assert!(!CouchDbBackend::is_conflict(&http(500)));
+    // 403 is a refusal of one request (a validate_doc_update function
+    // refusing a write answers it too), not of the login.
     assert!(CouchDbBackend::is_unauthorized(&http(401)));
-    assert!(CouchDbBackend::is_unauthorized(&http(403)));
+    assert!(!CouchDbBackend::is_unauthorized(&http(403)));
+    assert!(CouchDbBackend::is_forbidden(&http(403)));
+    assert!(!CouchDbBackend::is_forbidden(&http(401)));
     assert!(!CouchDbBackend::is_unauthorized(&http(404)));
 }
 
@@ -268,4 +272,27 @@ async fn bulk_fetches_take_winners_and_fail_on_row_errors() {
     let requests = handle.join().unwrap();
     assert!(requests[0].starts_with("POST /vault/_all_docs?include_docs=true"));
     assert!(requests[0].contains(r#"{"keys":["f:live","f:gone","f:never"]}"#));
+}
+
+/// `_all_docs` with keys answers every key with a row; an answer without
+/// rows, or without a row for a key, is malformed and must not read as
+/// "every document is gone".
+#[tokio::test]
+async fn a_bulk_answer_missing_rows_is_an_error() {
+    let (url, handle) = server(vec![
+        ("200 OK", r#"{"total_rows":0}"#.into()),
+        (
+            "200 OK",
+            r#"{"rows":[{"id":"f:a","key":"f:a","value":{"rev":"1-a"},"doc":{"_id":"f:a","_rev":"1-a"}}]}"#.into(),
+        ),
+    ]);
+    let backend = CouchDbBackend::new(&url, "vault", "user", "password")
+        .await
+        .unwrap();
+    assert!(backend.bulk_get_documents(&["f:a".into()]).await.is_err());
+    assert!(backend
+        .bulk_get_documents(&["f:a".into(), "f:b".into()])
+        .await
+        .is_err());
+    handle.join().unwrap();
 }

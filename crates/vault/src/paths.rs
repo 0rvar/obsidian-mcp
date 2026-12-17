@@ -8,16 +8,24 @@ const MAX_PATH_BYTES: usize = 4096;
 
 fn invalid() -> VaultError {
     VaultError::InvalidPath(
-        "use a vault-relative path with no leading slash, no empty, hidden (.) or internal (_) components, no backslashes, colons or control characters".into(),
+        "use a vault-relative path with no leading slash, no empty, hidden (.) or internal (_) components, no backslashes, colons, control characters or non-breaking spaces".into(),
     )
 }
 
+/// Characters Obsidian's `normalizePath` turns into a plain space. A path
+/// holding one would get a different document ID once the plugin
+/// normalises it.
+const REWRITTEN_SPACES: [char; 2] = ['\u{a0}', '\u{202f}'];
+
 /// A canonical vault-relative path: no traversal, hidden or internal
-/// components, backslashes, colons or control characters.
+/// components, backslashes, colons, control characters or the spaces
+/// Obsidian rewrites. The rest of what `normalizePath` changes (repeated,
+/// leading and trailing slashes, backslashes) is refused here too.
 fn check(path: &str) -> Result<()> {
     if path.is_empty()
         || path.len() > MAX_PATH_BYTES
         || path.contains(['\\', ':'])
+        || path.contains(REWRITTEN_SPACES)
         || path.chars().any(char::is_control)
         || path
             .split('/')
@@ -95,6 +103,16 @@ mod tests {
             assert!(note_path(path).is_err(), "{path:?}");
         }
         assert!(note_path("Work/My project/Åäö.md").is_ok());
+    }
+
+    #[test]
+    fn paths_reject_spaces_obsidian_rewrites() {
+        // Obsidian's normalizePath turns U+00A0 and U+202F into spaces, so
+        // the plugin would derive another document ID for such a path.
+        assert!(note_path("Work/a\u{a0}b.md").is_err());
+        assert!(note_path("Work/a\u{202f}b.md").is_err());
+        assert!(folder_prefix(Some("W\u{a0}ork")).is_err());
+        assert!(note_path("Work/a b.md").is_ok());
     }
 
     #[test]

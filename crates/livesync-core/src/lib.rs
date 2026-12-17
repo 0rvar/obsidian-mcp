@@ -10,7 +10,7 @@ mod types;
 
 pub use backend::SyncBackend;
 pub use chunking::{ChunkingAlgorithm, ChunkingConfig};
-pub use client::{content_hash, obfuscated_doc_id, LiveSyncClient, WriteCondition};
+pub use client::{content_hash, obfuscated_doc_id, write_block, LiveSyncClient, WriteCondition};
 pub use crypto::LiveSyncCrypto;
 pub use eden::{EdenChunk, EdenConfig, EdenManager, EdenStorage};
 pub use error::{LiveSyncError, Result};
