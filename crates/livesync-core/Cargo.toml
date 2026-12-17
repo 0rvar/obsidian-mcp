@@ -1,0 +1,31 @@
+[package]
+name = "livesync-core"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["segmenter"]
+segmenter = ["unicode-segmentation"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+async-trait = "0.1"
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["simple"] }
+hkdf = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+thiserror = "1"
+tracing = "0.1"
+rand = "0.8"
+chrono = "0.4"
+xxhash-rust = { version = "0.8.15", features = ["xxh32", "xxh64"] }
+sha1 = "0.10.6"
+unicode-segmentation = { version = "1.11", optional = true }
+serde_yaml = "0.9.34"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

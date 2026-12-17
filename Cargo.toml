@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/livesync-core", "crates/livesync-couchdb", "crates/server"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[profile.release]
+lto = true
+opt-level = "z"
