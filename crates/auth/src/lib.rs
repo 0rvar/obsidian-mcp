@@ -1,0 +1,446 @@
+//! A minimal OAuth 2.1 authorization server for a single-user MCP server, and
+//! the bearer check in front of the MCP endpoint.
+//!
+//! Tokens are sealed (XChaCha20-Poly1305 under the server key) and carry the
+//! vault credentials themselves, so the server stores no secrets. The state
+//! file lists live grants only; a token whose grant is gone is refused.
+//!
+//! Endpoints (see [`Auth::router`]):
+//! - `/.well-known/oauth-protected-resource[/<resource path>]` and
+//!   `/.well-known/oauth-authorization-server`: discovery metadata.
+//! - `/authorize` (LAN only): consent page asking for the vault credentials.
+//! - `/token`: code exchange and refresh-token rotation.
+//! - `/tokens` (LAN only): list and revoke grants, mint static tokens.
+//!
+//! The router needs the peer address: serve it with
+//! `into_make_service_with_connect_info::<SocketAddr>()`. Requests without
+//! `ConnectInfo` are refused on the LAN-only pages.
+
+mod authorize;
+mod bearer;
+mod claims;
+mod html;
+mod lan;
+mod metadata;
+mod seal;
+mod state;
+mod token;
+mod tokens_page;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::{
+    routing::{any, get, post},
+    Router,
+};
+use ipnet::IpNet;
+use tokio::sync::Mutex;
+use url::Url;
+
+pub use bearer::{require_bearer, RequireBearerLayer};
+pub use claims::VaultCredentials;
+pub use state::GrantKind;
+
+use claims::{CsrfClaims, TokenClaims};
+use seal::{Purpose, Sealer};
+use state::{Grant, RefreshState, Store};
+
+pub(crate) const CODE_TTL: u64 = 60;
+pub(crate) const ACCESS_TTL: u64 = 3600;
+pub(crate) const REFRESH_TTL: u64 = 90 * 86_400;
+pub(crate) const REFRESH_GRACE: u64 = 60;
+pub(crate) const AUTHREQ_TTL: u64 = 600;
+pub(crate) const CSRF_TTL: u64 = 3600;
+pub(crate) const LAST_USED_GRANULARITY: u64 = 60;
+pub(crate) const RATE_WINDOW: u64 = 600;
+pub(crate) const RATE_MAX_FAILURES: usize = 5;
+pub(crate) const RATE_LOCKOUT: u64 = 600;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("auth configuration: {0}")]
+    Config(String),
+    #[error("auth state file: {0}")]
+    StateFile(String),
+    #[error("auth state I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Why a credential check failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    /// The vault refused the credentials (wrong login or passphrase). Counts
+    /// towards the failed-login limit.
+    Rejected,
+    /// The vault could not be reached or answered unexpectedly. Does not count
+    /// towards the limit.
+    Unavailable,
+}
+
+/// Checks vault credentials entered on the consent and token pages. The vault
+/// URL and database come from the server's own configuration.
+// async-trait marks the boxed future #[must_use], which it already is.
+#[allow(clippy::double_must_use)]
+#[async_trait::async_trait]
+pub trait CredentialVerifier: Send + Sync + 'static {
+    async fn verify(&self, creds: &VaultCredentials) -> Result<(), VerifyError>;
+}
+
+/// A client allowed to use `/authorize`. The metadata document behind
+/// `client_id` is never fetched; this entry is all the server knows of it.
+#[derive(Clone, Debug)]
+pub struct AllowedClient {
+    pub client_id: String,
+    /// Exact-match redirect URIs.
+    pub redirect_uris: Vec<String>,
+    /// Shown on the consent page and as the label of grants it receives.
+    pub name: String,
+}
+
+impl AllowedClient {
+    /// claude.ai, Claude Desktop and the mobile apps.
+    pub fn claude_ai() -> Self {
+        Self {
+            client_id: "https://claude.ai/oauth/mcp-oauth-client-metadata".into(),
+            redirect_uris: vec!["https://claude.ai/api/mcp/auth_callback".into()],
+            name: "Claude".into(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AuthConfig {
+    /// Authorization server issuer, an origin without a path, e.g.
+    /// `https://obsidian.example.com`.
+    pub issuer: Url,
+    /// The protected MCP endpoint, e.g. `https://obsidian.example.com/mcp`.
+    pub resource: Url,
+    pub server_key: [u8; 32],
+    pub state_dir: PathBuf,
+    pub clients: Vec<AllowedClient>,
+    /// Client addresses allowed on the LAN-only pages.
+    pub lan_allow: Vec<IpNet>,
+    /// Addresses refused even when inside `lan_allow` (the home gateway,
+    /// which stands for traffic that came in through the public address).
+    pub lan_deny: Vec<IpNet>,
+    /// Peers whose `X-Real-IP` header names the client.
+    pub trusted_proxies: Vec<IpNet>,
+    /// Origins allowed to submit the LAN pages' forms (an `Origin` header
+    /// outside this list is refused). Defaults to the issuer's origin.
+    pub form_origins: Vec<String>,
+    /// Origins allowed on requests through [`Auth::require_bearer`]. A request
+    /// without an `Origin` header is always allowed past this check.
+    pub bearer_origins: Vec<String>,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("issuer", &self.issuer.as_str())
+            .field("resource", &self.resource.as_str())
+            .field("server_key", &"<redacted>")
+            .field("state_dir", &self.state_dir)
+            .field("clients", &self.clients)
+            .field("lan_allow", &self.lan_allow)
+            .field("lan_deny", &self.lan_deny)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("form_origins", &self.form_origins)
+            .field("bearer_origins", &self.bearer_origins)
+            .finish()
+    }
+}
+
+impl AuthConfig {
+    /// A config with the defaults: claude.ai as the only client, the private
+    /// and loopback ranges as LAN, an empty deny list, loopback as the trusted
+    /// proxy, the issuer as the only form origin and `https://claude.ai` as
+    /// the only bearer origin.
+    pub fn new(issuer: Url, resource: Url, server_key: [u8; 32], state_dir: PathBuf) -> Self {
+        let nets = |l: &[&str]| l.iter().map(|s| s.parse().expect("valid CIDR")).collect();
+        let form_origins = vec![issuer.origin().ascii_serialization()];
+        Self {
+            issuer,
+            resource,
+            server_key,
+            state_dir,
+            clients: vec![AllowedClient::claude_ai()],
+            lan_allow: nets(&[
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "127.0.0.0/8",
+                "fc00::/7",
+                "::1/128",
+            ]),
+            lan_deny: Vec::new(),
+            trusted_proxies: nets(&["127.0.0.0/8", "::1/128"]),
+            form_origins,
+            bearer_origins: vec!["https://claude.ai".into()],
+        }
+    }
+}
+
+/// Put into the request extensions by [`Auth::require_bearer`].
+#[derive(Clone)]
+pub struct Authed {
+    pub grant_id: String,
+    pub credentials: Arc<VaultCredentials>,
+}
+
+impl std::fmt::Debug for Authed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Authed").field("grant_id", &self.grant_id).finish_non_exhaustive()
+    }
+}
+
+/// The authorization server and bearer check. Cheap to clone.
+#[derive(Clone)]
+pub struct Auth {
+    pub(crate) inner: Arc<Inner>,
+}
+
+pub(crate) struct Inner {
+    pub issuer: String,
+    pub resource: String,
+    pub resource_path: String,
+    pub sealer: Sealer,
+    pub clients: Vec<AllowedClient>,
+    pub lan: lan::LanPolicy,
+    pub form_origins: Vec<String>,
+    pub bearer_origins: Vec<String>,
+    pub verifier: Arc<dyn CredentialVerifier>,
+    pub store: Mutex<Store>,
+    pub writer: state::Writer,
+    /// Used authorization codes: code id -> (expiry, grant it produced).
+    pub used_codes: Mutex<HashMap<String, (u64, String)>>,
+    pub limiter: std::sync::Mutex<RateLimiter>,
+    /// Added to the system clock; tests move time with it.
+    pub clock_offset: AtomicU64,
+}
+
+#[derive(Default)]
+pub(crate) struct RateLimiter {
+    failures: VecDeque<u64>,
+    locked_until: u64,
+}
+
+impl RateLimiter {
+    pub(crate) fn locked(&self, now: u64) -> bool {
+        now < self.locked_until
+    }
+
+    pub(crate) fn fail(&mut self, now: u64) {
+        while self.failures.front().is_some_and(|&t| t + RATE_WINDOW <= now) {
+            self.failures.pop_front();
+        }
+        self.failures.push_back(now);
+        if self.failures.len() >= RATE_MAX_FAILURES {
+            self.locked_until = now + RATE_LOCKOUT;
+            self.failures.clear();
+            tracing::warn!("too many failed vault logins; refusing logins for {RATE_LOCKOUT} s");
+        }
+    }
+}
+
+fn origin_only(u: &Url, what: &str) -> Result<String> {
+    if !matches!(u.scheme(), "https" | "http") || u.host().is_none() {
+        return Err(Error::Config(format!("{what} must be an http(s) URL")));
+    }
+    if u.query().is_some() || u.fragment().is_some() {
+        return Err(Error::Config(format!("{what} must have no query or fragment")));
+    }
+    Ok(u.origin().ascii_serialization())
+}
+
+impl Auth {
+    pub async fn new(cfg: AuthConfig, verifier: Arc<dyn CredentialVerifier>) -> Result<Self> {
+        let issuer = origin_only(&cfg.issuer, "issuer")?;
+        if cfg.issuer.path() != "/" {
+            return Err(Error::Config("issuer must have no path".into()));
+        }
+        origin_only(&cfg.resource, "resource")?;
+        // `Url` writes an empty path as "/"; the resource identifier keeps the
+        // form the MCP URL was given in, minus that implied slash.
+        let resource = cfg.resource.as_str().trim_end_matches('/').to_string();
+        let resource_path = cfg.resource.path().trim_end_matches('/').to_string();
+        if cfg.clients.is_empty() {
+            return Err(Error::Config("no allowed clients".into()));
+        }
+        if cfg.clients.iter().any(|c| c.redirect_uris.is_empty()) {
+            return Err(Error::Config("an allowed client has no redirect URI".into()));
+        }
+        let state_dir = cfg.state_dir.clone();
+        let store = tokio::task::spawn_blocking(move || Store::load(&state_dir))
+            .await
+            .map_err(|e| Error::StateFile(e.to_string()))??;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                issuer,
+                resource,
+                resource_path,
+                sealer: Sealer::new(&cfg.server_key),
+                clients: cfg.clients,
+                lan: lan::LanPolicy {
+                    allow: cfg.lan_allow,
+                    deny: cfg.lan_deny,
+                    trusted_proxies: cfg.trusted_proxies,
+                },
+                form_origins: cfg.form_origins,
+                bearer_origins: cfg.bearer_origins,
+                verifier,
+                store: Mutex::new(store),
+                writer: state::Writer::new(&cfg.state_dir),
+                used_codes: Mutex::new(HashMap::new()),
+                limiter: std::sync::Mutex::new(RateLimiter::default()),
+                clock_offset: AtomicU64::new(0),
+            }),
+        })
+    }
+
+    /// Discovery metadata, `/authorize`, `/token` and `/tokens`. Mount at the
+    /// root of the issuer.
+    pub fn router(&self) -> Router {
+        let lan_only = Router::new()
+            .route("/authorize", get(authorize::get).post(authorize::post))
+            .route("/authorize/{*rest}", any(not_found))
+            .route("/tokens", get(tokens_page::get))
+            .route("/tokens/static", post(tokens_page::mint))
+            .route("/tokens/revoke", post(tokens_page::revoke))
+            .route("/tokens/revoke-all", post(tokens_page::revoke_all))
+            .route("/tokens/{*rest}", any(not_found))
+            .route_layer(axum::middleware::from_fn_with_state(self.clone(), tokens_page::lan_guard));
+        let prm_path = format!("/.well-known/oauth-protected-resource{}", self.inner.resource_path);
+        let mut public = Router::new()
+            .route("/.well-known/oauth-protected-resource", get(metadata::protected_resource))
+            .route("/.well-known/oauth-authorization-server", get(metadata::authorization_server))
+            .route("/token", post(token::token));
+        if prm_path != "/.well-known/oauth-protected-resource" {
+            public = public.route(&prm_path, get(metadata::protected_resource));
+        }
+        public.merge(lan_only).with_state(self.clone())
+    }
+
+    /// Middleware for the MCP route: requires a valid access or static token,
+    /// answers 401 with `WWW-Authenticate` otherwise, and puts [`Authed`] into
+    /// the request extensions.
+    pub fn require_bearer(&self) -> RequireBearerLayer {
+        bearer::layer(self.clone())
+    }
+
+    pub(crate) fn now(&self) -> u64 {
+        let sys = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        sys + self.inner.clock_offset.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn find_client(&self, client_id: &str) -> Option<&AllowedClient> {
+        self.inner.clients.iter().find(|c| c.client_id == client_id)
+    }
+
+    pub(crate) fn resource_metadata_url(&self) -> String {
+        format!("{}/.well-known/oauth-protected-resource{}", self.inner.issuer, self.inner.resource_path)
+    }
+
+    pub(crate) fn csrf(&self, form: &str) -> String {
+        self.inner
+            .sealer
+            .seal(Purpose::Csrf, &CsrfClaims { form: form.into(), exp: self.now() + CSRF_TTL })
+    }
+
+    pub(crate) fn check_csrf(&self, form: &str, token: Option<&str>) -> bool {
+        let Some(c) = token.and_then(|t| self.inner.sealer.open::<CsrfClaims>(Purpose::Csrf, t)) else {
+            return false;
+        };
+        c.form == form && self.now() < c.exp
+    }
+
+    /// Runs the verifier under the failed-login limit.
+    pub(crate) async fn verify_limited(&self, creds: &VaultCredentials) -> Result<(), LoginError> {
+        if self.inner.limiter.lock().unwrap().locked(self.now()) {
+            return Err(LoginError::Locked);
+        }
+        match self.inner.verifier.verify(creds).await {
+            Ok(()) => Ok(()),
+            Err(VerifyError::Rejected) => {
+                self.inner.limiter.lock().unwrap().fail(self.now());
+                Err(LoginError::Rejected)
+            }
+            Err(VerifyError::Unavailable) => Err(LoginError::Unavailable),
+        }
+    }
+
+    pub(crate) fn seal_token(&self, purpose: Purpose, claims: &TokenClaims) -> String {
+        self.inner.sealer.seal(purpose, claims)
+    }
+
+    /// Writes a snapshot of the grant list. Call without holding the store
+    /// lock; the file I/O runs on the blocking pool.
+    pub(crate) async fn persist(&self, snap: state::Snapshot) -> Result<(), Error> {
+        self.inner.writer.write(snap).await
+    }
+
+    /// Best-effort write of the current list, used after a rollback so the
+    /// file can't keep a change that memory no longer has.
+    pub(crate) async fn persist_current(&self) {
+        let snap = self.inner.store.lock().await.snapshot();
+        if let Err(e) = self.persist(snap).await {
+            tracing::error!(error = %e, "could not save the grant list");
+        }
+    }
+
+    /// Creates a grant and saves the state file.
+    pub(crate) async fn create_grant(&self, kind: GrantKind, label: String, refresh: Option<RefreshState>) -> Result<String, Error> {
+        let id = random_id();
+        let now = self.now();
+        let snap = {
+            let mut store = self.inner.store.lock().await;
+            store.insert(Grant { id: id.clone(), kind, label, created: now, last_used: now, refresh });
+            store.snapshot()
+        };
+        if let Err(e) = self.persist(snap).await {
+            self.inner.store.lock().await.remove(&id);
+            self.persist_current().await;
+            return Err(e);
+        }
+        Ok(id)
+    }
+
+    /// Deletes a grant; every token belonging to it stops working.
+    pub(crate) async fn delete_grant(&self, id: &str) {
+        let snap = {
+            let mut store = self.inner.store.lock().await;
+            if !store.remove(id) {
+                return;
+            }
+            store.snapshot()
+        };
+        if let Err(e) = self.persist(snap).await {
+            tracing::error!(error = %e, "saving the grant list after a revocation failed");
+        }
+    }
+}
+
+pub(crate) enum LoginError {
+    Locked,
+    Rejected,
+    Unavailable,
+}
+
+pub(crate) fn random_id() -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("system random source");
+    URL_SAFE_NO_PAD.encode(b)
+}
+
+async fn not_found() -> axum::http::StatusCode {
+    axum::http::StatusCode::NOT_FOUND
+}
