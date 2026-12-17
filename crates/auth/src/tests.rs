@@ -1307,3 +1307,25 @@ async fn slow_grant_save_does_not_block_other_codes() {
     assert!(start.elapsed() < std::time::Duration::from_millis(500), "{:?}", start.elapsed());
     assert_eq!(slow.await.unwrap(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn malformed_codes_and_large_bodies_are_refused_early() {
+    let t = setup().await;
+    let (code, verifier) = t.code().await;
+    // Wrong shape: refused without touching the code table.
+    let held = t.auth.inner.codes.lock().await;
+    for bad in [format!("{code}x"), code[1..].to_string(), format!("{}!", &code[1..]), "a".repeat(10_000)] {
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), t.exchange(&bad, &verifier)).await.expect("didn't wait for the lock");
+        assert_invalid_grant(&r);
+    }
+    drop(held);
+    // Bodies over the limit are refused on every route.
+    let big = format!("grant_type=authorization_code&code={}", "a".repeat(MAX_FORM_BODY));
+    let req = Request::post("/token").body(Body::from(big.clone())).unwrap();
+    assert_eq!(t.send(req, Some(PUBLIC)).await.status, StatusCode::PAYLOAD_TOO_LARGE);
+    for uri in ["/authorize", "/tokens/static", "/tokens/revoke", "/tokens/revoke-all"] {
+        assert_eq!(t.post_form(uri, big.clone(), LAN).await.status, StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
+    }
+    // The real code still works.
+    assert_eq!(t.exchange(&code, &verifier).await.status, StatusCode::OK);
+}

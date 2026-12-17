@@ -43,6 +43,15 @@ pub(crate) struct Codes {
     entries: HashMap<[u8; 32], CodeEntry>,
 }
 
+/// Length of a code as handed out: 32 bytes in unpadded base64url.
+pub(crate) const CODE_LEN: usize = 43;
+
+/// Whether `code` has the shape of a code this server issues. Checked
+/// before taking the code lock or hashing anything.
+pub(crate) fn well_formed(code: &str) -> bool {
+    code.len() == CODE_LEN && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn key(code: &str) -> [u8; 32] {
     Sha256::digest(code.as_bytes()).into()
 }
@@ -97,6 +106,10 @@ mod tests {
         let mut c = Codes::default();
         let code = c.issue(100, 160, binding(), creds(), None).unwrap();
         assert_eq!(URL_SAFE_NO_PAD.decode(&code).unwrap().len(), 32);
+        assert!(well_formed(&code));
+        assert!(!well_formed(&code[1..]));
+        assert!(!well_formed(&format!("{code}A")));
+        assert!(!well_formed(&format!("{}=", &code[1..])));
         assert!(matches!(c.get_mut(150, &code).map(|e| &e.state), Some(CodeState::Pending { .. })));
         assert!(c.get_mut(150, "other").is_none());
         c.get_mut(150, &code).unwrap().state = CodeState::Used { grant: "g".into() };

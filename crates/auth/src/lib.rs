@@ -90,6 +90,9 @@ pub(crate) const MAX_SCOPE_LEN: usize = 256;
 /// Longest username, password or passphrase accepted on the forms, in bytes.
 /// Keeps the tokens that carry them under the sealed-size limit.
 pub(crate) const MAX_CREDENTIAL_LEN: usize = 1024;
+/// Largest request body any route of [`Auth::router`] reads. The biggest
+/// legitimate one, the consent form, stays under 8 KiB.
+pub(crate) const MAX_FORM_BODY: usize = 16 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -365,7 +368,10 @@ impl Auth {
         if prm_path != "/.well-known/oauth-protected-resource" {
             public = public.route(&prm_path, get(metadata::protected_resource));
         }
-        public.merge(lan_only).with_state(self.clone())
+        public
+            .merge(lan_only)
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_FORM_BODY))
+            .with_state(self.clone())
     }
 
     /// Middleware for the MCP route: requires a valid access or static token,

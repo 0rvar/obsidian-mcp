@@ -59,6 +59,9 @@ async fn exchange_code(auth: &Auth, p: &Params) -> Response {
     let Some(code) = param(p, "code") else {
         return error(StatusCode::BAD_REQUEST, "invalid_request", "code is required");
     };
+    if !crate::codes::well_formed(code) {
+        return invalid_grant("invalid or expired authorization code");
+    }
     let mut codes = auth.inner.codes.lock().await;
     // Taken after the lock: a wait for it must not stretch a code's life.
     let now = auth.now();
