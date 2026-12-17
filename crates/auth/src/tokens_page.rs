@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use axum::{
     body::Bytes,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Extension, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -13,21 +13,23 @@ use axum::{
 
 use crate::authorize::{credentials_fit, param, parse_params, same_origin_post};
 use crate::claims::TokenClaims;
+use crate::lan::ClientIp;
 use crate::html::{self, escape, format_time};
 use crate::seal::Purpose;
 use crate::state::GrantKind;
 use crate::{random_id, Auth, LoginError, VaultCredentials, MAX_CREDENTIAL_LEN};
 
-pub(crate) async fn lan_guard(State(auth): State<Auth>, req: Request, next: Next) -> Response {
-    let allowed = req
+pub(crate) async fn lan_guard(State(auth): State<Auth>, mut req: Request, next: Next) -> Response {
+    let client = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|ConnectInfo(peer)| auth.inner.lan.allows(*peer, req.headers()));
-    if !allowed {
+        .and_then(|ConnectInfo(peer)| auth.inner.lan.allowed_client(*peer, req.headers()));
+    let Some(client) = client else {
         let mut resp = (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
         html::set_page_headers(resp.headers_mut());
         return resp;
-    }
+    };
+    req.extensions_mut().insert(ClientIp(client));
     next.run(req).await
 }
 
@@ -49,7 +51,11 @@ async fn list_page(auth: &Auth, notice: Option<String>, status: StatusCode) -> R
             "<tr><td>{label}</td><td>{kind}</td><td>{created}</td><td>{used}</td><td>\
 <form method=\"post\" action=\"/tokens/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{revoke_csrf}\">\
 <input type=\"hidden\" name=\"id\" value=\"{id}\"><button type=\"submit\">Revoke</button></form></td></tr>",
-            label = escape(&g.label),
+            label = if auth.revoked_unsaved(&g.id) {
+                format!("{} (revoked; removal not saved yet)", escape(&g.label))
+            } else {
+                escape(&g.label)
+            },
             created = format_time(g.created),
             used = format_time(g.last_used),
             id = escape(&g.id),
@@ -105,6 +111,11 @@ fn forbidden_form() -> Response {
     html::message(StatusCode::FORBIDDEN, "Forbidden", "This form was sent from another site or has expired.")
 }
 
+/// Revoking needs only LAN access and the form, not the vault credentials.
+/// That is a decision, not an oversight: revoking is the safe direction, and
+/// it has to work when the owner has lost a credential or suspects a token
+/// was stolen. Any LAN client can therefore sign Claude out; it can never
+/// sign anything in.
 pub(crate) async fn revoke(State(auth): State<Auth>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(p) = parse_params(&body) else {
         return html::message(StatusCode::BAD_REQUEST, "Invalid request", "A field was given more than once.");
@@ -121,6 +132,7 @@ pub(crate) async fn revoke(State(auth): State<Auth>, headers: HeaderMap, body: B
     see_tokens()
 }
 
+/// Same access rule as [`revoke`].
 pub(crate) async fn revoke_all(State(auth): State<Auth>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(p) = parse_params(&body) else {
         return html::message(StatusCode::BAD_REQUEST, "Invalid request", "A field was given more than once.");
@@ -135,7 +147,12 @@ pub(crate) async fn revoke_all(State(auth): State<Auth>, headers: HeaderMap, bod
     see_tokens()
 }
 
-pub(crate) async fn mint(State(auth): State<Auth>, headers: HeaderMap, body: Bytes) -> Response {
+pub(crate) async fn mint(
+    State(auth): State<Auth>,
+    Extension(ClientIp(client)): Extension<ClientIp>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let Some(p) = parse_params(&body) else {
         return html::message(StatusCode::BAD_REQUEST, "Invalid request", "A field was given more than once.");
     };
@@ -160,7 +177,7 @@ pub(crate) async fn mint(State(auth): State<Auth>, headers: HeaderMap, body: Byt
         let msg = format!("The username, password and passphrase must each be at most {MAX_CREDENTIAL_LEN} bytes.");
         return error(&msg, StatusCode::BAD_REQUEST).await;
     }
-    match auth.verify_limited(&creds).await {
+    match auth.verify_limited(&creds, client).await {
         Ok(()) => {}
         Err(LoginError::Rejected) => {
             tracing::info!("tokens page: vault refused the credentials");

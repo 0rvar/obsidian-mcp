@@ -83,20 +83,21 @@ async fn authenticate(auth: &Auth, token: &str) -> Option<Authed> {
     } else {
         (auth.inner.sealer.open::<TokenClaims>(Purpose::Static, token)?, GrantKind::Static)
     };
+    if auth.revoked_unsaved(&claims.gid) {
+        return None;
+    }
     let mut store = auth.inner.store.lock().await;
     let grant = store.get_mut(&claims.gid).filter(|g| g.kind == kind)?;
-    let snap = if now >= grant.last_used + LAST_USED_GRANULARITY {
+    let save = now >= grant.last_used + LAST_USED_GRANULARITY;
+    if save {
         grant.last_used = now;
-        Some(store.snapshot())
-    } else {
-        None
-    };
+    }
     drop(store);
     // Last-use times are informational; the request doesn't wait for the disk.
-    if let Some(snap) = snap {
+    if save {
         let auth = auth.clone();
         tokio::spawn(async move {
-            if let Err(e) = auth.persist(snap).await {
+            if let (_, Err(e)) = auth.commit(|_| ()).await {
                 tracing::warn!(error = %e, "could not record a grant's last use");
             }
         });

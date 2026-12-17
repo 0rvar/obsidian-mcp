@@ -5,14 +5,15 @@ use std::collections::HashMap;
 
 use axum::{
     body::Bytes,
-    extract::{RawQuery, State},
+    extract::{Extension, RawQuery, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use zeroize::Zeroizing;
 
 use crate::claims::AuthRequest;
-use crate::codes::PendingCode;
+use crate::codes::Binding;
+use crate::lan::ClientIp;
 use crate::html::{self, escape};
 use crate::seal::Purpose;
 use crate::{Auth, LoginError, VaultCredentials, AUTHREQ_TTL, CODE_TTL, MAX_CREDENTIAL_LEN, MAX_SCOPE_LEN, MAX_STATE_LEN};
@@ -192,7 +193,12 @@ They are checked against the vault now and stored only inside the tokens {client
     html::page(status, &format!("Connect {client_name}"), &body, &targets)
 }
 
-pub(crate) async fn post(State(auth): State<Auth>, headers: HeaderMap, body: Bytes) -> Response {
+pub(crate) async fn post(
+    State(auth): State<Auth>,
+    Extension(ClientIp(client)): Extension<ClientIp>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if !same_origin_post(&auth, &headers) {
         return html::message(StatusCode::FORBIDDEN, "Forbidden", "This form was sent from another site.");
     }
@@ -246,7 +252,7 @@ pub(crate) async fn post(State(auth): State<Auth>, headers: HeaderMap, body: Byt
         let msg = format!("The username, password and passphrase must each be at most {MAX_CREDENTIAL_LEN} bytes.");
         return consent_page(&auth, &req, sealed, Some(&msg), StatusCode::BAD_REQUEST);
     }
-    match auth.verify_limited(&creds).await {
+    match auth.verify_limited(&creds, client).await {
         Ok(()) => {}
         Err(LoginError::Rejected) => {
             tracing::info!("consent page: vault refused the credentials");
@@ -287,16 +293,14 @@ pub(crate) async fn post(State(auth): State<Auth>, headers: HeaderMap, body: Byt
         }
     }
     let now = auth.now();
-    let pending = PendingCode {
-        exp: now + CODE_TTL,
-        creds,
+    let binding = Binding {
         client_id: req.client_id.clone(),
         redirect_uri: req.redirect_uri.clone(),
         challenge: req.challenge.clone(),
         resource: req.resource.clone(),
-        scope: req.scope.clone(),
     };
-    let Some(code) = auth.inner.codes.lock().await.issue(now, pending) else {
+    let issued = auth.inner.codes.lock().await.issue(now, now + CODE_TTL, binding, creds, req.scope.clone());
+    let Some(code) = issued else {
         tracing::warn!("too many pending authorization codes");
         return consent_page(
             &auth,

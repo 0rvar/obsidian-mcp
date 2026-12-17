@@ -25,6 +25,7 @@ mod claims;
 mod codes;
 mod html;
 mod lan;
+mod limit;
 mod metadata;
 mod seal;
 mod state;
@@ -34,7 +35,8 @@ mod tokens_page;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -75,6 +77,9 @@ pub(crate) const LAST_USED_GRANULARITY: u64 = 60;
 pub(crate) const RATE_WINDOW: u64 = 600;
 pub(crate) const RATE_MAX_FAILURES: usize = 5;
 pub(crate) const RATE_LOCKOUT: u64 = 600;
+/// Failed verifications from all addresses together, within `RATE_WINDOW`,
+/// that lock every address out for `RATE_LOCKOUT`.
+pub(crate) const RATE_GLOBAL_MAX_FAILURES: usize = 50;
 /// How long a login waits for another one's verification before it is told
 /// to try again. Verifications run one at a time.
 pub(crate) const VERIFY_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -257,14 +262,18 @@ pub(crate) struct Inner {
     pub verifier: Arc<dyn CredentialVerifier>,
     pub store: Mutex<Store>,
     pub writer: state::Writer,
-    /// Held for a whole refresh, from reading the grant through saving (or
-    /// rolling back) the rotation. Without it a second refresher could hand
-    /// out a rotation that the first then rolls back after a failed save,
-    /// and the token it returned would revoke the grant on its next use.
-    pub refresh_lock: Mutex<()>,
+    /// Every change to the grant list goes through `Auth::commit` under this
+    /// lock, from the change through the save and, when the save fails, the
+    /// rollback. So no request ever sees or reports a change that isn't on
+    /// disk, and no rollback can undo another request's saved change.
+    pub commit_lock: Mutex<()>,
+    /// Grants revoked for token misuse whose removal couldn't be saved yet.
+    /// They are refused at once; the next successful commit removes them
+    /// from the file too.
+    pub unsaved_revocations: std::sync::Mutex<HashSet<String>>,
     /// Pending and recently used authorization codes.
     pub codes: Mutex<codes::Codes>,
-    pub limiter: std::sync::Mutex<RateLimiter>,
+    pub limiter: std::sync::Mutex<limit::Limiter>,
     /// Held across limit check, verification and recording the result, so
     /// parallel attempts can't get past the limit together.
     pub verify_slot: Mutex<()>,
@@ -274,30 +283,6 @@ pub(crate) struct Inner {
     /// a wall-clock second ticking mid-test can't move a boundary.
     #[cfg(test)]
     pub clock_base: u64,
-}
-
-#[derive(Default)]
-pub(crate) struct RateLimiter {
-    failures: VecDeque<u64>,
-    locked_until: u64,
-}
-
-impl RateLimiter {
-    pub(crate) fn locked(&self, now: u64) -> bool {
-        now < self.locked_until
-    }
-
-    pub(crate) fn fail(&mut self, now: u64) {
-        while self.failures.front().is_some_and(|&t| t + RATE_WINDOW <= now) {
-            self.failures.pop_front();
-        }
-        self.failures.push_back(now);
-        if self.failures.len() >= RATE_MAX_FAILURES {
-            self.locked_until = now + RATE_LOCKOUT;
-            self.failures.clear();
-            tracing::warn!("too many failed vault logins; refusing logins for {RATE_LOCKOUT} s");
-        }
-    }
 }
 
 fn origin_only(u: &Url, what: &str) -> Result<String> {
@@ -348,9 +333,10 @@ impl Auth {
                 verifier,
                 store: Mutex::new(store),
                 writer: state::Writer::new(&cfg.state_dir),
-                refresh_lock: Mutex::new(()),
+                commit_lock: Mutex::new(()),
+                unsaved_revocations: std::sync::Mutex::new(HashSet::new()),
                 codes: Mutex::new(codes::Codes::default()),
-                limiter: std::sync::Mutex::new(RateLimiter::default()),
+                limiter: std::sync::Mutex::new(limit::Limiter::default()),
                 verify_slot: Mutex::new(()),
                 clock_offset: AtomicU64::new(0),
                 #[cfg(test)]
@@ -419,18 +405,19 @@ impl Auth {
         c.form == form && self.now() < c.exp
     }
 
-    /// Runs the verifier under the failed-login limit.
-    pub(crate) async fn verify_limited(&self, creds: &VaultCredentials) -> Result<(), LoginError> {
+    /// Runs the verifier under the failed-login limit for `client`, the
+    /// address the LAN guard established.
+    pub(crate) async fn verify_limited(&self, creds: &VaultCredentials, client: IpAddr) -> Result<(), LoginError> {
         let Ok(_slot) = tokio::time::timeout(VERIFY_QUEUE_WAIT, self.inner.verify_slot.lock()).await else {
             return Err(LoginError::Busy);
         };
-        if self.inner.limiter.lock().unwrap().locked(self.now()) {
+        if self.inner.limiter.lock().unwrap().locked(client, self.now()) {
             return Err(LoginError::Locked);
         }
         match self.inner.verifier.verify(creds).await {
             Ok(()) => Ok(()),
             Err(VerifyError::Rejected) => {
-                self.inner.limiter.lock().unwrap().fail(self.now());
+                self.inner.limiter.lock().unwrap().fail(client, self.now());
                 Err(LoginError::Rejected)
             }
             Err(VerifyError::Unavailable) => Err(LoginError::Unavailable),
@@ -469,76 +456,78 @@ impl Auth {
         ok
     }
 
-    /// Writes a snapshot of the grant list. Call without holding the store
-    /// lock; the file I/O runs on the blocking pool.
-    pub(crate) async fn persist(&self, snap: state::Snapshot) -> Result<(), Error> {
-        self.inner.writer.write(snap).await
+    /// Applies `change` to the grant list and saves it, as one step: commits
+    /// run one at a time, and when the save fails the list goes back to
+    /// what it was before, which is what the file holds. Revocations waiting
+    /// in `unsaved_revocations` are applied first and leave that set once
+    /// saved. Returns what `change` returned and whether the save worked.
+    pub(crate) async fn commit<R>(&self, change: impl FnOnce(&mut Store) -> R) -> (R, Result<(), Error>) {
+        let _commit = self.inner.commit_lock.lock().await;
+        let waiting: Vec<String> = self.inner.unsaved_revocations.lock().unwrap().iter().cloned().collect();
+        let (before, out, snap) = {
+            let mut store = self.inner.store.lock().await;
+            let before = store.grants().to_vec();
+            for id in &waiting {
+                store.take(id);
+            }
+            let out = change(&mut store);
+            (before, out, store.snapshot())
+        };
+        match self.inner.writer.write(snap).await {
+            Ok(()) => {
+                let mut set = self.inner.unsaved_revocations.lock().unwrap();
+                for id in &waiting {
+                    set.remove(id);
+                }
+                (out, Ok(()))
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not save the grant list; change undone");
+                self.inner.store.lock().await.replace(before);
+                (out, Err(e))
+            }
+        }
     }
 
-    /// Best-effort write of the current list, used after a rollback so the
-    /// file can't keep a change that memory no longer has.
-    pub(crate) async fn persist_current(&self) {
-        let snap = self.inner.store.lock().await.snapshot();
-        if let Err(e) = self.persist(snap).await {
-            tracing::error!(error = %e, "could not save the grant list");
-        }
+    /// Whether a grant was revoked for misuse and is waiting to be saved.
+    pub(crate) fn revoked_unsaved(&self, id: &str) -> bool {
+        self.inner.unsaved_revocations.lock().unwrap().contains(id)
     }
 
     /// Creates a grant and saves the state file.
     pub(crate) async fn create_grant(&self, kind: GrantKind, label: String, refresh: Option<RefreshState>) -> Result<String, Error> {
         let id = random_id();
         let now = self.now();
-        let snap = {
-            let mut store = self.inner.store.lock().await;
-            store.insert(Grant { id: id.clone(), kind, label, created: now, last_used: now, refresh });
-            store.snapshot()
-        };
-        if let Err(e) = self.persist(snap).await {
-            self.inner.store.lock().await.take(&id);
-            self.persist_current().await;
-            return Err(e);
-        }
+        let grant = Grant { id: id.clone(), kind, label, created: now, last_used: now, refresh };
+        self.commit(|store| store.insert(grant)).await.1?;
         Ok(id)
     }
 
-    /// Deletes a grant after token misuse. It stays gone from memory even
-    /// when the file can't be saved: refusing a possibly stolen token now
-    /// matters more than the file agreeing.
+    /// Revokes a grant after token misuse. It is refused from this moment,
+    /// even when the file can't be saved: refusing a possibly stolen token
+    /// matters more than the file agreeing. An unsaved removal is retried
+    /// with the next commit.
     pub(crate) async fn revoke_fail_closed(&self, id: &str) {
-        let snap = {
-            let mut store = self.inner.store.lock().await;
-            if store.take(id).is_none() {
-                return;
-            }
-            store.snapshot()
-        };
-        if let Err(e) = self.persist(snap).await {
+        self.inner.unsaved_revocations.lock().unwrap().insert(id.to_string());
+        if let (_, Err(e)) = self.commit(|_| ()).await {
             tracing::error!(error = %e, grant_id = %id, "grant revoked in memory, but the grant list could not be saved");
         }
     }
 
     /// Deletes grants (all of them for `None`); every token belonging to them
-    /// stops working. When the file can't be saved, the grants are put back,
-    /// so memory matches the file, and the error is returned.
+    /// stops working. When the file can't be saved nothing changes, in
+    /// memory as in the file, and the error is returned.
     pub(crate) async fn delete_grants(&self, id: Option<&str>) -> Result<(), Error> {
-        let (removed, snap) = {
-            let mut store = self.inner.store.lock().await;
-            let removed = match id {
-                Some(id) => store.take(id).into_iter().collect(),
-                None => store.take_all(),
-            };
-            if removed.is_empty() {
-                return Ok(());
+        self.commit(|store| match id {
+            Some(id) => {
+                store.take(id);
             }
-            (removed, store.snapshot())
-        };
-        if let Err(e) = self.persist(snap).await {
-            tracing::error!(error = %e, "saving the grant list after a revocation failed; revocation undone");
-            self.inner.store.lock().await.restore(removed);
-            self.persist_current().await;
-            return Err(e);
-        }
-        Ok(())
+            None => {
+                store.take_all();
+            }
+        })
+        .await
+        .1
     }
 }
 

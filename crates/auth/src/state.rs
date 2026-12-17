@@ -108,14 +108,9 @@ impl Store {
         std::mem::take(&mut self.grants)
     }
 
-    /// Puts back grants taken out, skipping any id that is present again.
-    pub(crate) fn restore(&mut self, grants: Vec<Grant>) {
-        for g in grants {
-            if !self.grants.iter().any(|x| x.id == g.id) {
-                self.grants.push(g);
-            }
-        }
-        self.grants.sort_by_key(|g| g.created);
+    /// Replaces the whole list; used to undo a change whose save failed.
+    pub(crate) fn replace(&mut self, grants: Vec<Grant>) {
+        self.grants = grants;
     }
 
     /// Serializes the current list. Cheap; meant to be taken under the lock
@@ -146,6 +141,9 @@ pub(crate) struct Writer {
     /// Milliseconds each write waits before doing anything.
     #[cfg(test)]
     pub delay_ms: std::sync::atomic::AtomicU64,
+    /// Writes begun.
+    #[cfg(test)]
+    pub started: std::sync::atomic::AtomicUsize,
 }
 
 impl Writer {
@@ -159,6 +157,8 @@ impl Writer {
             fail_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            started: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -170,6 +170,7 @@ impl Writer {
         #[cfg(test)]
         {
             use std::sync::atomic::Ordering::SeqCst;
+            self.started.fetch_add(1, SeqCst);
             let delay = self.delay_ms.load(SeqCst);
             if delay > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;

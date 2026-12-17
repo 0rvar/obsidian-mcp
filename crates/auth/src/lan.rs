@@ -6,6 +6,11 @@ use std::net::{IpAddr, SocketAddr};
 use axum::http::HeaderMap;
 use ipnet::IpNet;
 
+/// The client address the LAN guard established, in the extensions of every
+/// request to a LAN-only route.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientIp(pub IpAddr);
+
 pub(crate) struct LanPolicy {
     pub allow: Vec<IpNet>,
     pub deny: Vec<IpNet>,
@@ -41,11 +46,15 @@ impl LanPolicy {
         Some(ip.to_canonical())
     }
 
+    #[cfg(test)]
     pub(crate) fn allows(&self, peer: SocketAddr, headers: &HeaderMap) -> bool {
-        match self.client_ip(peer, headers) {
-            Some(ip) => contains(&self.allow, ip) && !contains(&self.deny, ip),
-            None => false,
-        }
+        self.allowed_client(peer, headers).is_some()
+    }
+
+    /// The client address when it may use the LAN-only pages.
+    pub(crate) fn allowed_client(&self, peer: SocketAddr, headers: &HeaderMap) -> Option<IpAddr> {
+        self.client_ip(peer, headers)
+            .filter(|ip| contains(&self.allow, *ip) && !contains(&self.deny, *ip))
     }
 }
 

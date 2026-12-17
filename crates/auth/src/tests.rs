@@ -1151,3 +1151,159 @@ async fn claude_com_callback_is_accepted() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 }
+
+// Second review round: each of these failed before its fix.
+
+#[tokio::test]
+async fn failed_revoke_cannot_resurrect_a_concurrent_revoke_all() {
+    let t = setup().await;
+    let (a1, _) = t.login().await;
+    let (a2, _) = t.login().await;
+    let g1 = t.call_mcp(Some(&a1)).await.body.split_once(' ').unwrap().1.to_string();
+    t.auth.inner.writer.delay_ms.store(30, Ordering::SeqCst);
+    t.auth.inner.writer.fail_once.store(true, Ordering::SeqCst);
+    let (single, all) = tokio::join!(t.auth.delete_grants(Some(&g1)), t.auth.delete_grants(None));
+    t.auth.inner.writer.delay_ms.store(0, Ordering::SeqCst);
+    assert!(single.is_err(), "the first save fails");
+    assert!(all.is_ok(), "revoke-all reported done");
+    // Reported done, so it is done: nothing comes back.
+    assert_eq!(t.grant_count(), 0);
+    assert_eq!(t.call_mcp(Some(&a1)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(t.call_mcp(Some(&a2)).await.status, StatusCode::UNAUTHORIZED);
+    let file = std::fs::read_to_string(t.dir.join("tokens.json")).unwrap();
+    assert!(!file.contains(&g1), "{file}");
+}
+
+#[tokio::test]
+async fn failed_revoke_cannot_resurrect_a_misuse_revocation() {
+    let t = setup().await;
+    let (a1, _) = t.login().await;
+    let g1 = t.call_mcp(Some(&a1)).await.body.split_once(' ').unwrap().1.to_string();
+    t.auth.inner.writer.delay_ms.store(30, Ordering::SeqCst);
+    t.auth.inner.writer.fail_once.store(true, Ordering::SeqCst);
+    let (single, ()) = tokio::join!(t.auth.delete_grants(Some(&g1)), t.auth.revoke_fail_closed(&g1));
+    t.auth.inner.writer.delay_ms.store(0, Ordering::SeqCst);
+    assert!(single.is_err());
+    assert_eq!(t.call_mcp(Some(&a1)).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn unsaved_misuse_revocation_still_refuses_and_is_saved_later() {
+    let t = setup().await;
+    let (a1, r1) = t.login().await;
+    let g1 = t.call_mcp(Some(&a1)).await.body.split_once(' ').unwrap().1.to_string();
+    t.auth.inner.writer.fail_once.store(true, Ordering::SeqCst);
+    t.auth.revoke_fail_closed(&g1).await;
+    assert_eq!(t.call_mcp(Some(&a1)).await.status, StatusCode::UNAUTHORIZED);
+    assert_invalid_grant(&t.refresh(&r1).await);
+    // The next successful save carries the revocation to disk.
+    t.login().await;
+    let file = std::fs::read_to_string(t.dir.join("tokens.json")).unwrap();
+    assert!(!file.contains(&g1), "{file}");
+    assert_eq!(t.grant_count(), 1);
+}
+
+#[tokio::test]
+async fn unauthenticated_code_replay_changes_nothing() {
+    let t = setup().await;
+    let (code, verifier) = t.code().await;
+    let r = t.exchange(&code, &verifier).await;
+    let access = r.json()["access_token"].as_str().unwrap().to_string();
+    // Someone holding only the spent code: wrong verifier, wrong client.
+    assert_invalid_grant(&t.exchange(&code, "x123456789x123456789x123456789x123456789x123").await);
+    let r = t
+        .token(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", "https://evil.example/client"),
+            ("code_verifier", &verifier),
+        ])
+        .await;
+    assert_invalid_grant(&r);
+    assert_eq!(t.call_mcp(Some(&access)).await.status, StatusCode::OK);
+    assert_eq!(t.grant_count(), 1);
+    // A replay that proves the binding is misuse and revokes.
+    assert_invalid_grant(&t.exchange(&code, &verifier).await);
+    assert_eq!(t.call_mcp(Some(&access)).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn one_address_cannot_lock_out_another() {
+    let t = setup().await;
+    let (page, _) = t.consent().await;
+    let post = |user: &str, pw: &str| {
+        form(&[
+            ("authreq", &extract(&page.body, "authreq")),
+            ("csrf", &extract(&page.body, "csrf")),
+            ("username", user),
+            ("password", pw),
+            ("passphrase", PP),
+            ("decision", "approve"),
+        ])
+    };
+    let other = "10.20.20.66:1";
+    for _ in 0..RATE_MAX_FAILURES {
+        assert_eq!(t.post_form("/authorize", post("alice", "bad"), other).await.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(t.post_form("/authorize", post("alice", PW), other).await.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(t.post_form("/authorize", post("alice", PW), LAN).await.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn global_ceiling_backs_up_the_per_address_limit() {
+    let t = setup().await;
+    let (page, _) = t.consent().await;
+    let post = |pw: &str| {
+        form(&[
+            ("authreq", &extract(&page.body, "authreq")),
+            ("csrf", &extract(&page.body, "csrf")),
+            ("username", "alice"),
+            ("password", pw),
+            ("passphrase", PP),
+            ("decision", "approve"),
+        ])
+    };
+    let mut n = 0;
+    'outer: for host in 10..250 {
+        let addr = format!("10.20.21.{host}:1");
+        for _ in 0..RATE_MAX_FAILURES - 1 {
+            if n == RATE_GLOBAL_MAX_FAILURES {
+                break 'outer;
+            }
+            assert_eq!(t.post_form("/authorize", post("bad"), &addr).await.status, StatusCode::UNAUTHORIZED);
+            n += 1;
+        }
+    }
+    assert_eq!(t.post_form("/authorize", post(PW), LAN).await.status, StatusCode::TOO_MANY_REQUESTS);
+    t.advance(RATE_LOCKOUT);
+    let (page, _) = t.consent().await;
+    assert_eq!(t.submit_consent(&page, "alice", PW, PP).await.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_grant_save_does_not_block_other_codes() {
+    let t = setup().await;
+    let (code, verifier) = t.code().await;
+    let (page, _) = t.consent().await;
+    t.auth.inner.writer.delay_ms.store(1000, Ordering::SeqCst);
+    let app = t.app.clone();
+    let body = form(&[
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("redirect_uri", REDIRECT),
+        ("client_id", CLIENT),
+        ("code_verifier", &verifier),
+    ]);
+    let slow = tokio::spawn(async move {
+        let req = Request::post("/token").body(Body::from(body)).unwrap();
+        send_to(app, req, Some(PUBLIC)).await.status
+    });
+    while t.auth.inner.writer.started.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    // Another consent issues its code without waiting for that save.
+    let start = tokio::time::Instant::now();
+    assert_eq!(t.submit_consent(&page, "alice", PW, PP).await.status, StatusCode::SEE_OTHER);
+    assert!(start.elapsed() < std::time::Duration::from_millis(500), "{:?}", start.elapsed());
+    assert_eq!(slow.await.unwrap(), StatusCode::OK);
+}

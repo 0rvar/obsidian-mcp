@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 
 use crate::authorize::{param, parse_params, same_resource, valid_pkce_string, Params};
 use crate::claims::TokenClaims;
-use crate::codes::CodeEntry;
+use crate::codes::CodeState;
 use crate::seal::Purpose;
 use crate::state::{GrantKind, RefreshState};
 use crate::{random_id, Auth, VaultCredentials, ACCESS_TTL, PREVIOUS_REFRESH_WINDOW, REFRESH_TTL};
@@ -59,62 +59,78 @@ async fn exchange_code(auth: &Auth, p: &Params) -> Response {
     let Some(code) = param(p, "code") else {
         return error(StatusCode::BAD_REQUEST, "invalid_request", "code is required");
     };
-    let now = auth.now();
-    // Held until the code is marked used, so one code yields one grant.
     let mut codes = auth.inner.codes.lock().await;
-    let c = match codes.get(now, code) {
-        None => return invalid_grant("invalid or expired authorization code"),
-        Some(CodeEntry::Used { grant, .. }) => {
-            // A second use also revokes what the first produced
-            // (RFC 6749 §4.1.2).
-            let grant = grant.clone();
-            drop(codes);
-            tracing::warn!("authorization code reused; revoking the grant it produced");
-            auth.revoke_fail_closed(&grant).await;
-            return invalid_grant("authorization code already used");
-        }
-        Some(CodeEntry::Pending(c)) => c,
+    // Taken after the lock: a wait for it must not stretch a code's life.
+    let now = auth.now();
+    let Some(entry) = codes.get_mut(now, code) else {
+        return invalid_grant("invalid or expired authorization code");
     };
-    if param(p, "client_id") != Some(c.client_id.as_str()) {
+    // Every use, a replay included, must prove the binding first: someone
+    // holding only the code changes nothing.
+    let b = &entry.binding;
+    if param(p, "client_id") != Some(b.client_id.as_str()) {
         return invalid_grant("client_id does not match the authorization code");
     }
     // OAuth 2.1 lets a PKCE client leave redirect_uri out here; when sent, it
     // must be the one the code was issued for.
-    if param(p, "redirect_uri").is_some_and(|r| r != c.redirect_uri) {
+    if param(p, "redirect_uri").is_some_and(|r| r != b.redirect_uri) {
         return invalid_grant("redirect_uri does not match the authorization code");
     }
     if let Some(r) = param(p, "resource") {
-        if !same_resource(r, &c.resource) {
+        if !same_resource(r, &b.resource) {
             return error(StatusCode::BAD_REQUEST, "invalid_target", "unknown resource");
         }
     }
     let Some(verifier) = param(p, "code_verifier").filter(|v| valid_pkce_string(v)) else {
         return invalid_grant("a valid code_verifier is required");
     };
-    if !pkce_matches(verifier, &c.challenge) {
+    if !pkce_matches(verifier, &b.challenge) {
         return invalid_grant("code_verifier does not match");
     }
-    let creds = c.creds.clone();
-    let client_id = c.client_id.clone();
-    let scope = c.scope.clone();
+    let client_id = b.client_id.clone();
+    let (creds, scope) = match std::mem::replace(&mut entry.state, CodeState::InFlight) {
+        CodeState::Pending { creds, scope } => (creds, scope),
+        CodeState::InFlight => return invalid_grant("authorization code is being exchanged"),
+        CodeState::Used { grant } => {
+            // A proven second use is misuse and revokes what the first
+            // produced (RFC 6749 §4.1.2).
+            entry.state = CodeState::Used { grant: grant.clone() };
+            drop(codes);
+            tracing::warn!("authorization code reused; revoking the grant it produced");
+            auth.revoke_fail_closed(&grant).await;
+            return invalid_grant("authorization code already used");
+        }
+    };
+    // Not held across the save: other codes keep moving meanwhile.
+    drop(codes);
 
     let label = auth.find_client(&client_id).map(|cl| cl.name.clone()).unwrap_or_else(|| client_id.clone());
     let refresh_id = random_id();
-    let grant = match auth
+    let created = auth
         .create_grant(
             GrantKind::Oauth,
             label,
             Some(RefreshState { current: refresh_id.clone(), issued: now, previous: None, replaced_at: None }),
         )
-        .await
-    {
-        Ok(g) => g,
+        .await;
+    let mut codes = auth.inner.codes.lock().await;
+    let entry = codes.get_mut(auth.now(), code);
+    let grant = match created {
+        Ok(g) => {
+            if let Some(e) = entry {
+                e.state = CodeState::Used { grant: g.clone() };
+            }
+            g
+        }
         Err(e) => {
+            // Put the code back so the client can retry within its lifetime.
+            if let Some(entry) = entry {
+                entry.state = CodeState::Pending { creds, scope };
+            }
             tracing::error!(error = %e, "could not save a new grant");
             return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "could not save the grant");
         }
     };
-    codes.consume(code, grant.clone());
     drop(codes);
     tracing::info!(grant_id = %grant, "exchanged an authorization code");
     token_pair(auth, &grant, &refresh_id, now, &creds, &client_id, scope.as_deref())
@@ -195,50 +211,60 @@ async fn refresh(auth: &Auth, p: &Params) -> Response {
         }
     }
 
-    let _refresh = auth.inner.refresh_lock.lock().await;
-    let mut store = auth.inner.store.lock().await;
-    let Some(grant) = store.get_mut(&t.gid) else {
-        return invalid_grant("grant revoked");
-    };
-    if grant.kind != GrantKind::Oauth {
-        return invalid_grant("invalid refresh token");
+    enum Outcome {
+        Gone,
+        Issue { refresh_id: String, issued: u64 },
+        Reused,
     }
-    let before = (grant.refresh.clone(), grant.last_used);
-    let Some(rs) = grant.refresh.as_mut() else {
-        return invalid_grant("invalid refresh token");
-    };
-    let (refresh_id, issued) = if rs.current == t.jti {
-        let new_id = random_id();
-        rs.previous = Some(std::mem::replace(&mut rs.current, new_id.clone()));
-        rs.replaced_at = Some(now);
-        rs.issued = now;
-        (new_id, now)
-    } else if rs.previous.as_deref() == Some(t.jti.as_str()) && rs.replaced_at.is_some_and(|at| now < at + PREVIOUS_REFRESH_WINDOW) {
-        // A racing refresher with the token just replaced gets the current
-        // refresh token again (same id, so either copy keeps working).
-        (rs.current.clone(), rs.issued)
-    } else {
-        let gid = t.gid.clone();
-        drop(store);
-        auth.revoke_fail_closed(&gid).await;
-        tracing::warn!(grant_id = %gid, "old refresh token reused; grant revoked");
-        return invalid_grant("refresh token already used");
-    };
-    grant.last_used = now;
-    let snap = store.snapshot();
-    drop(store);
-    if let Err(e) = auth.persist(snap).await {
-        tracing::error!(error = %e, "could not save a refresh-token rotation; rolling it back");
-        // Undo the rotation unless something else changed the grant since,
-        // so the presented token stays the current one.
-        let mut store = auth.inner.store.lock().await;
-        if let Some(g) = store.get_mut(&t.gid) {
-            if g.refresh.as_ref().is_some_and(|r| r.current == refresh_id && r.issued == issued) {
-                (g.refresh, g.last_used) = before;
+    // The decision and its save are one commit, so a concurrent refresher
+    // only ever sees a rotation that is on disk.
+    let gid = t.gid.clone();
+    let jti = t.jti.clone();
+    let (outcome, saved) = auth
+        .commit(|store| {
+            let now = auth.now();
+            let Some(grant) = store.get_mut(&gid).filter(|g| g.kind == GrantKind::Oauth) else {
+                return Outcome::Gone;
+            };
+            let Some(rs) = grant.refresh.as_mut() else {
+                return Outcome::Gone;
+            };
+            let out = if rs.current == jti {
+                let new_id = random_id();
+                rs.previous = Some(std::mem::replace(&mut rs.current, new_id.clone()));
+                rs.replaced_at = Some(now);
+                rs.issued = now;
+                Outcome::Issue { refresh_id: new_id, issued: now }
+            } else if rs.previous.as_deref() == Some(jti.as_str())
+                && rs.replaced_at.is_some_and(|at| now < at + PREVIOUS_REFRESH_WINDOW)
+            {
+                // The replaced token, retried or raced, gets the current
+                // refresh token again (same id, so either copy keeps working).
+                Outcome::Issue { refresh_id: rs.current.clone(), issued: rs.issued }
+            } else {
+                // Misuse: refused from now on even if the save fails.
+                auth.inner.unsaved_revocations.lock().unwrap().insert(gid.clone());
+                store.take(&gid);
+                return Outcome::Reused;
+            };
+            grant.last_used = now;
+            out
+        })
+        .await;
+    let (refresh_id, issued) = match outcome {
+        Outcome::Gone => return invalid_grant("grant revoked"),
+        Outcome::Reused => {
+            if saved.is_ok() {
+                auth.inner.unsaved_revocations.lock().unwrap().remove(&gid);
             }
+            tracing::warn!(grant_id = %gid, "old refresh token reused; grant revoked");
+            return invalid_grant("refresh token already used");
         }
-        drop(store);
-        auth.persist_current().await;
+        Outcome::Issue { refresh_id, issued } => (refresh_id, issued),
+    };
+    if saved.is_err() {
+        // The rotation was undone with the failed save; the presented token
+        // is still the current one and a retry rotates it normally.
         return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "could not save the grant");
     }
     token_pair(auth, &t.gid, &refresh_id, issued, &t.creds, &client_id, t.scope.as_deref())
