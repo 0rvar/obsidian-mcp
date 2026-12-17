@@ -1,51 +1,65 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::Context;
-use axum::{routing::get, Router};
+use obsidian_mcp::{config, router, Config, CouchDbConnector, CouchDbVerifier, VaultHolder};
 use tokio::signal::unix::{signal, SignalKind};
 use tracing_subscriber::EnvFilter;
-
-// The livesync crates are not used yet; naming them keeps them linked into
-// the binary so the workspace build proves they compile together.
-use livesync_core as _;
-use livesync_couchdb as _;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8787";
+const USAGE: &str = "usage: obsidian-mcp [gen-key]
+
+Without arguments, runs the server, configured from the environment (see AGENTS.md).
+gen-key prints a new random server key (32 bytes, base64) for SERVER_KEY_FILE.";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => {}
+        ["gen-key"] => {
+            println!("{}", config::generate_key());
+            return Ok(());
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
 
-    let listen_addr: SocketAddr = std::env::var("LISTEN_ADDR")
-        .unwrap_or_else(|_| DEFAULT_LISTEN_ADDR.to_string())
-        .parse()
-        .context("LISTEN_ADDR is not a socket address")?;
+    let config = match Config::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprint!("{e}");
+            std::process::exit(2);
+        }
+    };
 
-    let app = Router::new().route("/healthz", get(healthz));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if config.log_json {
+        tracing_subscriber::fmt().json().with_env_filter(filter).init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
 
-    let listener = tokio::net::TcpListener::bind(listen_addr)
+    let verifier = Arc::new(CouchDbVerifier(config.vault_config()));
+    let holder = Arc::new(VaultHolder::new(CouchDbConnector(config.vault_config())));
+    let app = router(&config, verifier, holder).await.context("starting")?;
+
+    let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
-        .with_context(|| format!("binding {listen_addr}"))?;
-    tracing::info!(%listen_addr, "listening");
+        .with_context(|| format!("binding {}", config.listen_addr))?;
+    tracing::info!(listen_addr = %config.listen_addr, public_url = %config.public_url, "listening");
 
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("server error")?;
 
     tracing::info!("stopped");
     Ok(())
-}
-
-async fn healthz() -> &'static str {
-    "ok"
 }
 
 async fn shutdown_signal() {
