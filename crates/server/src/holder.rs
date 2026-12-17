@@ -120,20 +120,29 @@ impl<B: SyncBackend + 'static> VaultHolder<B> {
         self.current.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The open vault when it was opened with these credentials and CouchDB
-    /// has not refused them since. A refused one is dropped here.
+    /// The open vault when it was opened with these credentials and its sync
+    /// is still usable. One whose sync stopped because CouchDB refused the
+    /// login, or because the database was rebuilt, is dropped here, so the
+    /// caller connects again and finds out which it is now.
     fn matching(&self, fingerprint: &Fingerprint) -> Option<Vault<B>> {
         let mut current = self.lock();
         let c = current.as_ref()?;
         if !c.fingerprint.matches(fingerprint) {
             return None;
         }
-        if c.vault.status().state == VaultState::CredentialsRejected {
-            tracing::info!("dropped the vault connection: CouchDB refused its credentials");
-            *current = None;
-            return None;
+        match c.vault.status().state {
+            VaultState::CredentialsRejected => {
+                tracing::info!("dropped the vault connection: CouchDB refused its credentials");
+                *current = None;
+                None
+            }
+            VaultState::Rebuilt => {
+                tracing::info!("dropped the vault connection: the database was rebuilt");
+                *current = None;
+                None
+            }
+            _ => Some(c.vault.clone()),
         }
-        Some(c.vault.clone())
     }
 
     /// The vault for these credentials: the open one when they match it,
@@ -164,12 +173,13 @@ impl<B: SyncBackend + 'static> VaultHolder<B> {
         Ok(vault)
     }
 
-    /// Drops the open vault if it was opened with these credentials.
+    /// Drops the open vault if it was opened with these credentials, after
+    /// CouchDB refused them or the database was rebuilt.
     pub fn discard(&self, fingerprint: &Fingerprint) {
         let mut current = self.lock();
         if current.as_ref().is_some_and(|c| c.fingerprint.matches(fingerprint)) {
             *current = None;
-            tracing::info!("dropped the vault connection: CouchDB refused its credentials");
+            tracing::info!("dropped the vault connection after its sync stopped");
         }
     }
 

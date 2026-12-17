@@ -6,7 +6,8 @@ pub mod holder;
 pub mod journal;
 pub mod tools;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::routing::get;
@@ -23,18 +24,24 @@ pub use holder::{Connector, CouchDbConnector, CouchDbVerifier, VaultHolder};
 pub use journal::Journal;
 pub use tools::{ObsidianMcp, Shared};
 
+/// How long `/healthz` reuses its count of legacy-shape notes, which takes a
+/// pass over the whole mirror.
+pub const LEGACY_COUNT_TTL: Duration = Duration::from_secs(60);
+
 /// Every route the server answers: the auth crate's OAuth and LAN pages,
 /// `/mcp` behind a bearer token, and `/healthz`. Anything else is 404.
+/// `journal` is the caller's, so it can be drained at shutdown.
 pub async fn router<B: SyncBackend + 'static>(
     config: &Config,
     verifier: Arc<dyn CredentialVerifier>,
     holder: Arc<VaultHolder<B>>,
+    journal: Journal,
 ) -> anyhow::Result<Router> {
     let auth = Auth::new(config.auth_config(), verifier).await?;
     let shared = Arc::new(Shared {
         holder,
         auth: auth.clone(),
-        journal: Journal::open(&config.state_dir),
+        journal,
         writes: config.write_tools,
     });
 
@@ -51,16 +58,39 @@ pub async fn router<B: SyncBackend + 'static>(
         mcp_config,
     );
 
+    let health = Arc::new(Health { shared, legacy: Mutex::new(None) });
     Ok(auth
         .router()
         .merge(Router::new().route_service("/mcp", mcp).route_layer(auth.require_bearer()))
-        .route("/healthz", get(healthz::<B>).with_state(shared)))
+        .route("/healthz", get(healthz::<B>).with_state(health)))
+}
+
+struct Health<B: SyncBackend + 'static> {
+    shared: Arc<Shared<B>>,
+    /// When the legacy-shape count was taken, and the count.
+    legacy: Mutex<Option<(Instant, usize)>>,
+}
+
+impl<B: SyncBackend + 'static> Health<B> {
+    fn legacy_count(&self, vault: &obsidian_vault::Vault<B>) -> usize {
+        let mut cached = self.legacy.lock().unwrap_or_else(|e| e.into_inner());
+        match *cached {
+            Some((at, n)) if at.elapsed() < LEGACY_COUNT_TTL => n,
+            _ => {
+                let n = vault.legacy_shape_paths().len();
+                *cached = Some((Instant::now(), n));
+                n
+            }
+        }
+    }
 }
 
 /// Health without secrets or paths. Always 200 while the process serves,
 /// so an outage of CouchDB doesn't get the container restarted.
-async fn healthz<B: SyncBackend + 'static>(State(shared): State<Arc<Shared<B>>>) -> Json<Value> {
+async fn healthz<B: SyncBackend + 'static>(State(health): State<Arc<Health<B>>>) -> Json<Value> {
+    let shared = &health.shared;
     let writes = shared.writes;
+    let journal_dropped = shared.journal.dropped();
     let Some(vault) = shared.holder.current() else {
         return Json(json!({
             "status": "ok",
@@ -71,6 +101,7 @@ async fn healthz<B: SyncBackend + 'static>(State(shared): State<Arc<Shared<B>>>)
             "read_only": null,
             "legacy_shape_notes": null,
             "writes_enabled": writes,
+            "journal_dropped": journal_dropped,
         }));
     };
     let status = vault.status();
@@ -81,7 +112,10 @@ async fn healthz<B: SyncBackend + 'static>(State(shared): State<Arc<Shared<B>>>)
         .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds().max(0));
     let read_only = status.read_only.is_some();
     let degraded = read_only
-        || matches!(status.state, VaultState::Stalled | VaultState::CredentialsRejected);
+        || matches!(
+            status.state,
+            VaultState::Stalled | VaultState::CredentialsRejected | VaultState::Rebuilt
+        );
     Json(json!({
         "status": if degraded { "degraded" } else { "ok" },
         "state": status.state,
@@ -89,7 +123,8 @@ async fn healthz<B: SyncBackend + 'static>(State(shared): State<Arc<Shared<B>>>)
         "seconds_since_sync": seconds_since_sync,
         "undecodable_notes": status.undecodable_notes,
         "read_only": read_only,
-        "legacy_shape_notes": vault.legacy_shape_paths().len(),
+        "legacy_shape_notes": health.legacy_count(&vault),
         "writes_enabled": writes,
+        "journal_dropped": journal_dropped,
     }))
 }

@@ -2,10 +2,13 @@
 set -euo pipefail
 
 # Builds the image on server's buildkitd, pushes it to server's local
-# registry and restarts the service there.
+# registry, pulls it there and restarts the service.
 
-# Defined in hosts/server/features/obsidian-mcp.nix in the config repo.
-SERVICE="podman-obsidian-mcp.service"
+# The pod and its container are both named obsidian-mcp; defined in
+# hosts/server/features/obsidian-mcp.nix in the config repo (the config repo).
+SERVICE="podman-obsidian-mcp-obsidian-mcp.service"
+# The host port the unit publishes, for the health check after the restart.
+PORT=8790
 
 HOST="server"
 BUILDER="server-builder"
@@ -31,13 +34,20 @@ docker buildx build --builder "$BUILDER" --platform linux/amd64 \
   -t "$IMAGE" -f Dockerfile --push .
 log "Pushed to $IMAGE"
 
-log "Pulling new image on $HOST..."
-ssh "$HOST" "sudo podman pull $IMAGE"
-
-log "Restarting $SERVICE..."
-if ! ssh "$HOST" "sudo systemctl restart $SERVICE"; then
-  log "ERROR: restart failed"
+log "Pulling and restarting $SERVICE on $HOST..."
+if ! ssh "$HOST" "sudo podman pull $IMAGE && sudo systemctl restart $SERVICE"; then
+  log "ERROR: pull or restart failed"
   echo "  Logs: ssh $HOST \"sudo journalctl -u $SERVICE -n 100 --no-pager\""
   exit 1
 fi
-log "Deployed"
+
+for _ in $(seq 1 30); do
+  if out=$(ssh "$HOST" "curl -sf --max-time 5 http://127.0.0.1:$PORT/healthz"); then
+    log "Deployed: $out"
+    exit 0
+  fi
+  sleep 1
+done
+log "ERROR: no answer from /healthz after 30 s"
+echo "  Logs: ssh $HOST \"sudo journalctl -u $SERVICE -n 100 --no-pager\""
+exit 1

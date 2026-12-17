@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
-use obsidian_mcp::{config, router, Config, CouchDbConnector, CouchDbVerifier, VaultHolder};
+use obsidian_mcp::{config, router, Config, CouchDbConnector, CouchDbVerifier, Journal, VaultHolder};
 use tokio::signal::unix::{signal, SignalKind};
 use tracing_subscriber::EnvFilter;
 
@@ -46,7 +46,8 @@ async fn main() -> anyhow::Result<()> {
 
     let verifier = Arc::new(CouchDbVerifier(config.vault_config()));
     let holder = Arc::new(VaultHolder::new(CouchDbConnector(config.vault_config())));
-    let app = router(&config, verifier, holder).await.context("starting")?;
+    let journal = Journal::open(&config.state_dir).context("opening the write journal")?;
+    let app = router(&config, verifier, holder, journal.clone()).await.context("starting")?;
 
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
@@ -58,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("server error")?;
 
+    journal.shutdown();
     tracing::info!("stopped");
     Ok(())
 }

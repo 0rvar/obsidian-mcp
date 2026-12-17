@@ -101,7 +101,7 @@ fn test_config(setup: &Setup, dir: &std::path::Path) -> Config {
 }
 
 async fn seeded_backend() -> MemoryBackend {
-    let backend = MemoryBackend::encrypted();
+    let backend = MemoryBackend::encrypted_for(PASSPHRASE);
     let client = LiveSyncClient::new(backend.clone(), Some(PASSPHRASE)).await.unwrap();
     for (path, content) in [
         ("AGENTS.md", "# Vault guide\n\nPlans live in Work.\n"),
@@ -125,7 +125,8 @@ async fn serve(setup: &Setup<'_>) -> Server {
     let dir = temp_dir("srv");
     let config = test_config(setup, &dir);
     let holder = Arc::new(VaultHolder::new(MemoryConnector { backend: backend.clone() }));
-    let app = router(&config, Arc::new(FakeVerifier), holder).await.unwrap();
+    let journal = obsidian_mcp::Journal::open(&config.state_dir).unwrap();
+    let app = router(&config, Arc::new(FakeVerifier), holder, journal).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -382,7 +383,7 @@ async fn unauthenticated_requests_metadata_and_health() {
         json!({
             "status": "ok", "state": "none", "notes": null, "seconds_since_sync": null,
             "undecodable_notes": null, "read_only": null, "legacy_shape_notes": null,
-            "writes_enabled": true,
+            "writes_enabled": true, "journal_dropped": 0,
         })
     );
     let token = s.sign_in(None).await;
@@ -609,7 +610,7 @@ async fn every_tool_works_and_errors_are_tool_errors() {
         assert_eq!(line["outcome"], "ok");
         assert_eq!(line["path"], "Work/Plan.md");
         assert_eq!(line["version_before"], v0.as_str());
-        let plan_bytes = "# Plan\n\n## Tasks\n- one\n- one\n\n## Notes\nalpha beta".len();
+        let plan_bytes = "# Plan\n\n## Tasks\n- one\n- one\n\n## Notes\nalpha beta\n".len();
         assert_eq!(line["bytes_before"], plan_bytes);
         assert_eq!(line["bytes_after"], plan_bytes);
         assert!(line["grant_id"].is_string() && line["time"].is_string());
@@ -684,13 +685,24 @@ async fn every_tool_works_and_errors_are_tool_errors() {
 
 #[tokio::test]
 async fn refused_credentials_end_the_grant() {
+    for refusal in ["401", "403"] {
+        refused_login_ends_the_grant(refusal).await;
+    }
+}
+
+/// CouchDB stops accepting the login, as after a password change: with 401,
+/// or with 403 on every request (which the vault confirms before calling it
+/// a refused login).
+async fn refused_login_ends_the_grant(refusal: &str) {
     let s = serve(&DIRECT).await;
     let token = s.sign_in(None).await;
     handshake(&s, &token, V1).await;
     s.call(&token, V1, "search", json!({ "query": "alpha" })).await;
 
-    // CouchDB stops accepting the login, as after a password change.
-    s.backend.set_unauthorized(true);
+    match refusal {
+        "401" => s.backend.set_unauthorized(true),
+        _ => s.backend.set_forbidden(true),
+    }
     // Searches are served from the mirror until the feed sees the refusal;
     // from then on the call fails.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -702,11 +714,70 @@ async fn refused_credentials_end_the_grant() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     tool_error(&last, "credentials_rejected");
-    assert_eq!(s.health().await["state"], "none", "the refused vault is dropped");
+    assert_eq!(s.health().await["state"], "none", "{refusal}: the refused vault is dropped");
 
     let r = s
         .rpc_raw(&token, V1, HOST_NAME, "tools/call", json!({ "name": "search", "arguments": { "query": "alpha" } }))
         .await;
-    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{refusal}");
     assert!(r.headers()[WWW_AUTHENTICATE].to_str().unwrap().contains(r#"error="invalid_token""#));
+}
+
+/// The grant still works: the call is answered, not refused with a 401.
+async fn grant_still_valid(s: &Server, token: &str) {
+    let r = s.call(token, V1, "read", json!({ "path": "Journal.md" })).await;
+    structured(&r);
+}
+
+#[tokio::test]
+async fn a_refused_write_or_an_outage_keeps_the_grant() {
+    let s = serve(&DIRECT).await;
+    let token = s.sign_in(None).await;
+    handshake(&s, &token, V1).await;
+
+    // A validation function refusing writes: the login is fine.
+    s.backend.forbid_writes(true);
+    let r = s.call(&token, V1, "append", json!({ "path": "Journal.md", "content": "- x" })).await;
+    let e = tool_error(&r, "write_forbidden");
+    assert!(e["message"].as_str().unwrap().contains("don't retry"), "{e}");
+    grant_still_valid(&s, &token).await;
+    assert_eq!(s.health().await["state"], "ready", "the vault is kept");
+    s.backend.forbid_writes(false);
+
+    // CouchDB unreachable for a moment.
+    s.backend.set_unavailable(true);
+    let r = s.call(&token, V1, "append", json!({ "path": "Journal.md", "content": "- y" })).await;
+    let kind = r["structuredContent"]["error"].as_str().unwrap_or_default().to_string();
+    assert!(r["isError"] == true && ["unavailable", "write_unconfirmed"].contains(&kind.as_str()), "{r}");
+    s.backend.set_unavailable(false);
+    grant_still_valid(&s, &token).await;
+}
+
+#[tokio::test]
+async fn a_rebuilt_vault_is_reopened_without_a_new_sign_in() {
+    let s = serve(&DIRECT).await;
+    let token = s.sign_in(None).await;
+    handshake(&s, &token, V1).await;
+    s.call(&token, V1, "search", json!({ "query": "alpha" })).await;
+
+    // Obsidian rebuilds the database with a new salt, and a note arrives
+    // under it. The feed is held so the write below meets the rebuild before
+    // sync does. (Journal.md stays in the old encryption, which a real
+    // rebuild would replace; the write to it is what notices the new salt.)
+    s.backend.pause_feed(true);
+    s.backend.edit_settings(|st| st.pbkdf2salt = "AAAAAAAAAAAAAAAAAAAAAA==".into());
+    let rebuilt = LiveSyncClient::new(s.backend.clone(), Some(PASSPHRASE)).await.unwrap();
+    rebuilt.put_note("Work/Plan.md", "# Plan\n\nRebuilt.\n").await.unwrap();
+
+    let r = s.call(&token, V1, "append", json!({ "path": "Journal.md", "content": "- x" })).await;
+    let e = tool_error(&r, "rebuilt");
+    assert!(e["message"].as_str().unwrap().contains("Try once more"), "{e}");
+    s.backend.pause_feed(false);
+
+    // The next request opens the rebuilt vault with the same grant.
+    let r = s.call(&token, V1, "read", json!({ "path": "Work/Plan.md" })).await;
+    assert_eq!(structured(&r)["content"], "# Plan\n\nRebuilt.");
+    let r = s.call(&token, V1, "create", json!({ "path": "After.md", "content": "Written after the rebuild.\n" })).await;
+    structured(&r);
+    assert_eq!(s.health().await["state"], "ready");
 }

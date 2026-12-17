@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use http::request::Parts;
 use livesync_core::SyncBackend;
 use obsidian_auth::{Auth, Authed};
-use obsidian_vault::{Edit, ListSort, Outline, ReadResult, Vault, VaultError};
+use obsidian_vault::{Edit, ListSort, Outline, ReadResult, Vault, VaultError, VaultState};
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -212,16 +212,31 @@ fn error_kind(e: &VaultError) -> &'static str {
         VaultError::ReadOnly { .. } => "read_only",
         VaultError::Unsupported { .. } => "unsupported",
         VaultError::WriteUnconfirmed => "write_unconfirmed",
+        VaultError::WriteForbidden => "write_forbidden",
+        VaultError::DuplicatePath => "duplicate_path",
+        VaultError::Rebuilt => "rebuilt",
         VaultError::NotReady => "not_ready",
         VaultError::CredentialsRejected => "credentials_rejected",
         VaultError::Unavailable => "unavailable",
     }
 }
 
+/// What the model is told. Mostly the vault crate's own message; two say
+/// what this server does about them.
+fn error_message(e: &VaultError) -> String {
+    match e {
+        // The server drops the vault and the next request opens the rebuilt
+        // one with the same sign-in; only a changed passphrase needs a new one.
+        VaultError::Rebuilt => "The vault's database was rebuilt in Obsidian, so the copy this request used is out of date and nothing was changed. Try once more: the next call opens the rebuilt vault. If that call says the sign-in was refused, the owner has to sign in again.".into(),
+        VaultError::WriteForbidden => "The vault's database refused this change for the signed-in user. The sign-in itself is fine and reading still works, but this user may not change notes: don't retry the write. Tell the user what you would have changed.".into(),
+        _ => e.to_string(),
+    }
+}
+
 /// A tool error the model can act on: the message as text, and the same
 /// with the variant's data as structured content.
 pub fn vault_error_result(e: &VaultError) -> CallToolResult {
-    let message = e.to_string();
+    let message = error_message(e);
     let mut body = json!({ "error": error_kind(e), "message": message });
     match e {
         VaultError::VersionMismatch { current_version } => {
@@ -269,26 +284,23 @@ fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// A note's version and size as `read` shows it: its lines joined by line
-/// breaks, without a final line break. `None` when it can't be read or
-/// changes while being read.
-async fn snapshot<B: SyncBackend + 'static>(vault: &Vault<B>, path: &str) -> Option<(String, usize)> {
-    let mut offset = None;
-    let mut version: Option<String> = None;
-    let mut bytes = 0;
-    loop {
-        let page = vault.read(path, offset, None).await.ok()?;
-        match &version {
-            None => version = Some(page.version.clone()),
-            Some(v) if *v != page.version => return None,
-            Some(_) => bytes += 1,
-        }
-        bytes += page.content.len();
-        match page.next_offset {
-            Some(next) => offset = Some(next),
-            None => return version.map(|v| (v, bytes)),
-        }
+/// A `NotReady` from a vault whose sync has stopped is really that stop:
+/// the first load can end refused or rebuilt without the vault's ready
+/// signal firing, and the wait then times out instead.
+fn settle<B: SyncBackend + 'static>(e: VaultError, vault: Option<&Vault<B>>) -> VaultError {
+    match (&e, vault.map(|v| v.status().state)) {
+        (VaultError::NotReady, Some(VaultState::CredentialsRejected)) => VaultError::CredentialsRejected,
+        (VaultError::NotReady, Some(VaultState::Rebuilt)) => VaultError::Rebuilt,
+        _ => e,
     }
+}
+
+/// A version and size from a write result (`before` or `after`).
+fn stamp(v: &Value) -> (Option<String>, Option<usize>) {
+    (
+        v["version"].as_str().map(str::to_string),
+        v["bytes"].as_u64().map(|b| b as usize),
+    )
 }
 
 /// A write tool's note, for the journal.
@@ -304,16 +316,30 @@ impl<B: SyncBackend + 'static> ObsidianMcp<B> {
         }
     }
 
-    /// After CouchDB refused this request's credentials: drop the vault they
-    /// opened and revoke the grant, so the client's next request gets a 401
-    /// and signs in again.
-    async fn credentials_rejected(&self, authed: &Authed) {
-        let fingerprint = self.shared.holder.fingerprint(&authed.credentials);
-        self.shared.holder.discard(&fingerprint);
-        if self.shared.auth.revoke_grant(&authed.grant_id).await {
-            tracing::info!(grant_id = %authed.grant_id, "revoked a grant whose credentials CouchDB refused");
-        } else {
-            tracing::error!(grant_id = %authed.grant_id, "could not save the revocation of a grant whose credentials CouchDB refused");
+    /// What a vault error means for the connection and the grant:
+    /// - `CredentialsRejected` (CouchDB answered 401, or a 403 it confirmed
+    ///   on a second request): drop the vault the credentials opened and
+    ///   revoke the grant, so the client's next request gets a 401 and signs
+    ///   in again;
+    /// - `Rebuilt`: drop the vault so the next request opens the rebuilt
+    ///   database with the same credentials; the grant stays;
+    /// - anything else, including a refused write, changes nothing.
+    async fn after_error(&self, authed: &Authed, e: &VaultError) {
+        match e {
+            VaultError::CredentialsRejected => {
+                let fingerprint = self.shared.holder.fingerprint(&authed.credentials);
+                self.shared.holder.discard(&fingerprint);
+                if self.shared.auth.revoke_grant(&authed.grant_id).await {
+                    tracing::info!(grant_id = %authed.grant_id, "revoked a grant whose credentials CouchDB refused");
+                } else {
+                    tracing::error!(grant_id = %authed.grant_id, "could not save the revocation of a grant whose credentials CouchDB refused");
+                }
+            }
+            VaultError::Rebuilt => {
+                let fingerprint = self.shared.holder.fingerprint(&authed.credentials);
+                self.shared.holder.discard(&fingerprint);
+            }
+            _ => {}
         }
     }
 
@@ -336,18 +362,17 @@ impl<B: SyncBackend + 'static> ObsidianMcp<B> {
         } else {
             let outcome = match self.shared.holder.vault(&authed.credentials).await {
                 Ok(vault) => {
-                    let before = match &write {
-                        Some(w) => snapshot(&vault, w.path).await,
-                        None => None,
-                    };
-                    let outcome = op(vault.clone()).await.and_then(|value| {
-                        serde_json::to_value(value).map_err(|error| {
-                            tracing::error!(tool, %error, "could not serialise a tool result");
-                            VaultError::Unavailable
+                    let outcome = op(vault.clone())
+                        .await
+                        .and_then(|value| {
+                            serde_json::to_value(value).map_err(|error| {
+                                tracing::error!(tool, %error, "could not serialise a tool result");
+                                VaultError::Unavailable
+                            })
                         })
-                    });
+                        .map_err(|e| settle(e, Some(&vault)));
                     if let Some(w) = &write {
-                        self.journal(tool, authed, w, &vault, before, &outcome).await;
+                        self.journal(tool, authed, w, &outcome);
                     }
                     outcome
                 }
@@ -356,9 +381,7 @@ impl<B: SyncBackend + 'static> ObsidianMcp<B> {
             match outcome {
                 Ok(v) => (CallToolResult::structured(v), "ok"),
                 Err(e) => {
-                    if e == VaultError::CredentialsRejected {
-                        self.credentials_rejected(authed).await;
-                    }
+                    self.after_error(authed, &e).await;
                     (vault_error_result(&e), error_kind(&e))
                 }
             }
@@ -374,43 +397,29 @@ impl<B: SyncBackend + 'static> ObsidianMcp<B> {
         result
     }
 
-    async fn journal(
-        &self,
-        tool: &'static str,
-        authed: &Authed,
-        write: &Write<'_>,
-        vault: &Vault<B>,
-        before: Option<(String, usize)>,
-        outcome: &Result<Value, VaultError>,
-    ) {
-        let (outcome, path, version) = match outcome {
+    /// Journals a write that landed (with the versions and sizes the vault
+    /// reports for the attempt that succeeded) or may have landed.
+    fn journal(&self, tool: &'static str, authed: &Authed, write: &Write<'_>, outcome: &Result<Value, VaultError>) {
+        let (outcome, path, before, after) = match outcome {
             Ok(v) => (
                 "ok",
                 v["path"].as_str().unwrap_or(write.path).to_string(),
-                v["version"].as_str().map(str::to_string),
+                stamp(&v["before"]),
+                stamp(&v["after"]),
             ),
-            Err(VaultError::WriteUnconfirmed) => ("unconfirmed", write.path.to_string(), None),
+            Err(VaultError::WriteUnconfirmed) => ("unconfirmed", write.path.to_string(), (None, None), (None, None)),
             Err(_) => return,
         };
-        let after = snapshot(vault, &path).await;
-        // The size after is only reported for the version the write made.
-        let (version_after, bytes_after) = match (version, after) {
-            (Some(v), Some((av, ab))) if v == av => (Some(v), Some(ab)),
-            (Some(v), _) => (Some(v), None),
-            (None, Some((av, ab))) => (Some(av), Some(ab)),
-            (None, None) => (None, None),
-        };
-        let (version_before, bytes_before) = before.map_or((None, None), |(v, b)| (Some(v), Some(b)));
         self.shared.journal.record(Entry {
             time: now_rfc3339(),
             grant_id: authed.grant_id.clone(),
             tool,
             outcome,
             path,
-            version_before,
-            version_after,
-            bytes_before,
-            bytes_after,
+            version_before: before.0,
+            version_after: after.0,
+            bytes_before: before.1,
+            bytes_after: after.1,
         });
     }
 
@@ -422,22 +431,21 @@ impl<B: SyncBackend + 'static> ObsidianMcp<B> {
             return instructions(None, writes);
         };
         let guide = match self.shared.holder.vault(&authed.credentials).await {
-            Ok(vault) => match vault.wait_ready(INITIALIZE_WAIT).await {
-                Ok(()) => match vault.guide().await {
-                    Ok(guide) => guide,
-                    Err(VaultError::CredentialsRejected) => {
-                        self.credentials_rejected(authed).await;
-                        None
-                    }
-                    Err(_) => None,
-                },
-                Err(_) => None,
-            },
-            Err(VaultError::CredentialsRejected) => {
-                self.credentials_rejected(authed).await;
+            Ok(vault) => {
+                let guide = match vault.wait_ready(INITIALIZE_WAIT).await {
+                    Ok(()) => vault.guide().await,
+                    Err(e) => Err(e),
+                };
+                guide.map_err(|e| settle(e, Some(&vault)))
+            }
+            Err(e) => Err(e),
+        };
+        let guide = match guide {
+            Ok(guide) => guide,
+            Err(e) => {
+                self.after_error(authed, &e).await;
                 None
             }
-            Err(_) => None,
         };
         instructions(guide.as_deref(), writes)
     }
