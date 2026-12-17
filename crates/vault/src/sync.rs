@@ -1,16 +1,16 @@
 //! The background task: the first load of every note, then the changes feed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::stream::{self, StreamExt};
-use livesync_core::{LiveSyncNote, NoteDocument, SyncBackend};
+use livesync_core::{LiveSyncError, LiveSyncNote, NoteDocument, SyncBackend};
 use tracing::{debug, info, warn};
 
 use crate::mirror::Mirror;
 use crate::paths::is_note_path;
-use crate::Shared;
+use crate::{Shared, VaultState};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -25,6 +25,51 @@ const FEED_LIMIT: usize = 500;
 const DECODE_RETRIES: u32 = 5;
 /// The feed's wait while documents are queued for another decode attempt.
 const RETRY_POLL: Duration = Duration::from_secs(2);
+/// Consecutive failed feed rounds after which the vault reports itself
+/// stalled (sync keeps retrying).
+const STALL_AFTER: u32 = 3;
+
+/// Whether a failure is CouchDB refusing the credentials.
+fn is_unauthorized<B: SyncBackend>(error: &BoxError) -> bool {
+    if let Some(inner) = error.downcast_ref::<B::Error>() {
+        return B::is_unauthorized(inner);
+    }
+    if let Some(LiveSyncError::Backend(inner)) = error.downcast_ref::<LiveSyncError>() {
+        return inner
+            .downcast_ref::<B::Error>()
+            .is_some_and(B::is_unauthorized);
+    }
+    false
+}
+
+/// Note documents that failed to decode. Each is retried on the next few
+/// feed rounds (a chunk may arrive just after the note listing it), then
+/// again whenever any chunk changes, until it decodes or goes away.
+#[derive(Default)]
+struct Undecoded {
+    /// Quick retries left, by document ID.
+    quick: HashMap<String, u32>,
+    /// Every document that failed its last decode.
+    all: HashSet<String>,
+}
+
+impl Undecoded {
+    fn failed(&mut self, id: &str) {
+        if self.all.insert(id.to_string()) {
+            self.quick.insert(id.to_string(), DECODE_RETRIES);
+        } else if let Some(left) = self.quick.get_mut(id) {
+            *left -= 1;
+            if *left == 0 {
+                self.quick.remove(id);
+            }
+        }
+    }
+
+    fn resolved(&mut self, id: &str) {
+        self.quick.remove(id);
+        self.all.remove(id);
+    }
+}
 
 struct Backoff(Duration);
 
@@ -45,60 +90,101 @@ impl Backoff {
 
 pub(crate) async fn run<B: SyncBackend + 'static>(shared: Arc<Shared<B>>) {
     let mut backoff = Backoff::new();
+    let mut undecoded = Undecoded::default();
     let mut since = loop {
-        match initial_load(&shared).await {
+        match initial_load(&shared, &mut undecoded).await {
             Ok(since) => break since,
+            Err(error) if is_unauthorized::<B>(&error) => {
+                warn!("CouchDB refused the credentials while loading the vault; sync stopped");
+                shared.health().state = VaultState::CredentialsRejected;
+                return;
+            }
             Err(error) => {
                 warn!(%error, "loading the vault failed; retrying");
                 backoff.wait().await;
             }
         }
     };
+    {
+        let mut health = shared.health();
+        health.state = VaultState::Ready;
+        health.last_sync = Some(SystemTime::now());
+        health.undecodable = undecoded.all.len();
+    }
     shared.ready.send_replace(true);
     backoff.reset();
-    let mut retries: HashMap<String, u32> = HashMap::new();
+    let mut failures = 0;
+    // Deletions the feed reported without a revision that the mirror
+    // refused (a local write happened since the poll began); fetched again
+    // next round to learn the document's state.
+    let mut recheck: HashSet<String> = HashSet::new();
     loop {
-        let wait = if retries.is_empty() {
+        let wait = if undecoded.quick.is_empty() {
             shared.options.longpoll_timeout
         } else {
             RETRY_POLL
         };
         let feed_epoch = shared.read().epoch();
-        let page = match shared
-            .client
-            .backend()
-            .changes(&since, Some(wait), Some(FEED_LIMIT))
-            .await
-        {
-            Ok(page) => page,
-            Err(error) => {
-                warn!(%error, "the vault changes feed failed; retrying");
-                backoff.wait().await;
-                continue;
-            }
-        };
-        let mut removed = Vec::new();
-        let mut fetch: Vec<String> = retries.keys().cloned().collect();
-        for change in page.results {
-            if change.deleted {
-                retries.remove(&change.id);
-                removed.push(change.id);
-            } else if is_note_id(&change.id) && !fetch.contains(&change.id) {
-                fetch.push(change.id);
-            }
-        }
-        match refresh(&shared, &fetch, &mut retries).await {
-            Ok(()) => {
-                let mut mirror = shared.write();
-                for id in &removed {
-                    mirror.remove_fetched(id, feed_epoch);
+        let round = async {
+            let page = shared
+                .client
+                .backend()
+                .changes(&since, Some(wait), Some(FEED_LIMIT))
+                .await?;
+            let mut removed = Vec::new();
+            let mut fetch: HashSet<String> = undecoded.quick.keys().cloned().collect();
+            fetch.extend(recheck.iter().cloned());
+            let mut chunk_arrived = false;
+            for change in page.results {
+                if change.deleted {
+                    removed.push((change.id, change.rev));
+                } else if is_note_id(&change.id) {
+                    fetch.insert(change.id);
+                } else if LiveSyncNote::is_chunk(&change.id) {
+                    chunk_arrived = true;
                 }
-                drop(mirror);
-                since = page.last_seq;
+            }
+            if chunk_arrived {
+                fetch.extend(undecoded.all.iter().cloned());
+            }
+            for (id, _) in &removed {
+                fetch.remove(id);
+            }
+            let fetch: Vec<String> = fetch.into_iter().collect();
+            refresh(&shared, &fetch, &mut undecoded).await?;
+            let mut mirror = shared.write();
+            let mut refused = HashSet::new();
+            for (id, rev) in removed {
+                undecoded.resolved(&id);
+                let unknown = rev.is_none();
+                if !mirror.remove_fetched(&id, rev, feed_epoch) && unknown {
+                    refused.insert(id);
+                }
+            }
+            Ok::<_, BoxError>((page.last_seq, refused))
+        };
+        match round.await {
+            Ok((next, refused)) => {
+                since = next;
+                recheck = refused;
+                failures = 0;
                 backoff.reset();
+                let mut health = shared.health();
+                health.state = VaultState::Ready;
+                health.last_sync = Some(SystemTime::now());
+                health.undecodable = undecoded.all.len();
+            }
+            Err(error) if is_unauthorized::<B>(&error) => {
+                warn!("CouchDB refused the credentials while following the vault; sync stopped");
+                shared.health().state = VaultState::CredentialsRejected;
+                return;
             }
             Err(error) => {
-                warn!(%error, "applying vault changes failed; retrying");
+                failures += 1;
+                warn!(%error, failures, "following vault changes failed; retrying");
+                if failures >= STALL_AFTER {
+                    shared.health().state = VaultState::Stalled;
+                }
                 backoff.wait().await;
             }
         }
@@ -112,12 +198,12 @@ fn is_note_id(id: &str) -> bool {
 }
 
 /// Fetches the documents `ids` and applies them to the mirror. A document
-/// that is gone leaves the mirror; one that fails to decode is queued in
-/// `retries`, which also clears for each that succeeds.
+/// that is gone leaves the mirror; one that fails to decode is recorded in
+/// `undecoded`, and cleared from it once it decodes.
 async fn refresh<B: SyncBackend>(
     shared: &Shared<B>,
     ids: &[String],
-    retries: &mut HashMap<String, u32>,
+    undecoded: &mut Undecoded,
 ) -> Result<(), BoxError> {
     for batch in ids.chunks(shared.options.load_batch.max(1)) {
         let fetched_at = shared.read().epoch();
@@ -137,28 +223,24 @@ async fn refresh<B: SyncBackend>(
             .await?;
         let mut mirror = shared.write();
         for id in gone {
-            retries.remove(&id);
-            mirror.remove_fetched(&id, fetched_at);
+            undecoded.resolved(&id);
+            mirror.remove_fetched(&id, None, fetched_at);
         }
         for ((id, _), result) in present.into_iter().zip(decoded) {
             match result {
                 Ok(Some(doc)) => {
-                    retries.remove(&id);
+                    undecoded.resolved(&id);
                     mirror.apply(doc, fetched_at);
                 }
                 Ok(None) => {
-                    retries.remove(&id);
-                    mirror.remove_fetched(&id, fetched_at);
+                    undecoded.resolved(&id);
+                    mirror.remove_fetched(&id, None, fetched_at);
                 }
                 Err(error) => {
-                    let attempts = retries.entry(id.clone()).or_insert(0);
-                    *attempts += 1;
-                    if *attempts > DECODE_RETRIES {
-                        warn!(doc_id = %id, %error, "giving up on a vault document that does not decode");
-                        retries.remove(&id);
-                    } else {
-                        debug!(doc_id = %id, %error, "vault document did not decode; will retry");
-                    }
+                    // The previous content stays readable until the
+                    // document decodes again.
+                    debug!(doc_id = %id, %error, "vault document did not decode; will retry");
+                    undecoded.failed(&id);
                 }
             }
         }
@@ -195,7 +277,10 @@ pub(crate) async fn note_ids<B: SyncBackend>(backend: &B) -> Result<Vec<String>,
 /// follow from. The sequence is taken first, so a change made during the
 /// load is applied again by the feed rather than missed. Bodies are fetched
 /// in batches of `load_batch` documents, `load_concurrency` at a time.
-async fn initial_load<B: SyncBackend>(shared: &Shared<B>) -> Result<String, BoxError> {
+async fn initial_load<B: SyncBackend>(
+    shared: &Shared<B>,
+    undecoded: &mut Undecoded,
+) -> Result<String, BoxError> {
     let started = Instant::now();
     let backend = shared.client.backend();
     let since = backend.changes("now", None, None).await?.last_seq;
@@ -207,20 +292,21 @@ async fn initial_load<B: SyncBackend>(shared: &Shared<B>) -> Result<String, BoxE
         .map(|batch| async move { load_batch(shared, &batch).await })
         .buffer_unordered(shared.options.load_concurrency.max(1));
     let mut mirror = Mirror::default();
-    let (mut done, mut failed) = (0, 0);
+    let mut done = 0;
+    let mut failed = Vec::new();
     let mut last_report = Instant::now();
     while let Some(batch) = results.next().await {
-        let batch = batch?;
+        let (ids, batch) = batch?;
         done += batch.len();
-        for result in batch {
+        for (id, result) in ids.into_iter().zip(batch) {
             match result {
                 Ok(Some(doc)) => {
                     mirror.apply(doc, 0);
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    failed += 1;
-                    debug!(%error, "vault document did not decode");
+                    debug!(doc_id = %id, %error, "vault document did not decode");
+                    failed.push(id);
                 }
             }
         }
@@ -230,8 +316,15 @@ async fn initial_load<B: SyncBackend>(shared: &Shared<B>) -> Result<String, BoxE
         }
     }
     drop(results);
-    if failed > 0 {
-        warn!(failed, "vault documents that did not decode were left out");
+    if !failed.is_empty() {
+        warn!(
+            failed = failed.len(),
+            "vault documents that did not decode were left out; they load when their chunks arrive"
+        );
+    }
+    *undecoded = Undecoded::default();
+    for id in &failed {
+        undecoded.failed(id);
     }
     info!(
         notes = mirror.len(),
@@ -242,25 +335,37 @@ async fn initial_load<B: SyncBackend>(shared: &Shared<B>) -> Result<String, BoxE
     Ok(since)
 }
 
+/// What one batch of the first load decoded, with the ID of each result.
+type Loaded = (
+    Vec<String>,
+    Vec<livesync_core::Result<Option<NoteDocument>>>,
+);
+
 /// Fetches and decodes one batch of documents by ID, retrying a failed
 /// request a few times.
 async fn load_batch<B: SyncBackend>(
     shared: &Shared<B>,
     ids: &[String],
-) -> Result<Vec<livesync_core::Result<Option<NoteDocument>>>, BoxError> {
+) -> Result<Loaded, BoxError> {
     let mut attempt = 1;
     loop {
         let fetched = async {
             let docs = shared.client.backend().bulk_get_documents(ids).await?;
-            let bodies: Vec<_> = ids.iter().filter_map(|id| docs.get(id).cloned()).collect();
+            let present: Vec<String> = ids
+                .iter()
+                .filter(|id| docs.contains_key(*id))
+                .cloned()
+                .collect();
+            let bodies: Vec<_> = present.iter().map(|id| docs[id].clone()).collect();
             let decoded = shared
                 .client
                 .decode_note_documents(&bodies, &is_note_path)
                 .await?;
-            Ok::<_, BoxError>(decoded)
+            Ok::<_, BoxError>((present, decoded))
         };
         match fetched.await {
-            Ok(decoded) => return Ok(decoded),
+            Ok(loaded) => return Ok(loaded),
+            Err(error) if is_unauthorized::<B>(&error) => return Err(error),
             Err(error) if attempt < BATCH_ATTEMPTS => {
                 debug!(%error, attempt, "vault batch failed; retrying");
                 tokio::time::sleep(BACKOFF_START * attempt).await;

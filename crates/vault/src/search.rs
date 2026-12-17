@@ -39,10 +39,12 @@ fn fold(source: &str) -> Folded {
     Folded { text, origin }
 }
 
-/// The query's terms, lowercased: quoted phrases kept whole, everything
-/// else split on whitespace. An unterminated quote runs to the end.
+/// The query's distinct terms, lowercased, in order: quoted phrases kept
+/// whole, everything else split on whitespace. An unterminated quote runs
+/// to the end.
 pub fn parse_query(query: &str) -> Vec<String> {
-    query
+    let mut terms: Vec<String> = Vec::new();
+    for term in query
         .split('"')
         .enumerate()
         .flat_map(|(i, part)| {
@@ -54,6 +56,21 @@ pub fn parse_query(query: &str) -> Vec<String> {
         })
         .map(|t| fold(t).text)
         .filter(|t| !t.is_empty())
+    {
+        if !terms.contains(&term) {
+            terms.push(term);
+        }
+    }
+    terms
+}
+
+/// Which of `terms` occur in the note's path or content.
+pub fn terms_present(path: &str, content: &str, terms: &[String]) -> Vec<bool> {
+    let folded_path = fold(path).text;
+    let body = fold(content).text;
+    terms
+        .iter()
+        .map(|t| folded_path.contains(t.as_str()) || body.contains(t.as_str()))
         .collect()
 }
 
@@ -86,7 +103,8 @@ pub fn score(path: &str, content: &str, terms: &[String]) -> Option<Scored> {
         let in_path = folded_path.matches(term.as_str()).count();
         title_hits += in_path;
         hits += in_path;
-        let mut seen_lines = Vec::new();
+        // Matches come in text order, so a line repeats only consecutively.
+        let mut last_line = None;
         for (at, _) in body.text.match_indices(term.as_str()) {
             let source_at = body.origin[at];
             let line = index.line_of(source_at);
@@ -96,8 +114,8 @@ pub fn score(path: &str, content: &str, terms: &[String]) -> Option<Scored> {
             }
             let entry = lines.entry(line).or_insert((source_at, 0));
             entry.0 = entry.0.min(source_at);
-            if !seen_lines.contains(&line) {
-                seen_lines.push(line);
+            if last_line != Some(line) {
+                last_line = Some(line);
                 entry.1 += 1;
             }
         }

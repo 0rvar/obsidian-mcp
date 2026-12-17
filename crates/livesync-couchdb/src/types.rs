@@ -29,4 +29,12 @@ pub struct ChangesRow {
     pub id: String,
     #[serde(default)]
     pub deleted: bool,
+    /// The winning revision (CouchDB's default `style=main_only`).
+    #[serde(default)]
+    pub changes: Vec<ChangeRev>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangeRev {
+    pub rev: String,
 }

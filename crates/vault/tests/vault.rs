@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 use livesync_core::{content_hash, LiveSyncClient, SyncBackend};
 use obsidian_vault::memory::MemoryBackend;
 use obsidian_vault::{
-    ChangeContext, Credentials, Edit, ListEntry, Vault, VaultError, VaultOptions,
+    ChangeContext, Credentials, Edit, ListEntry, ListSort, Vault, VaultError, VaultOptions,
+    VaultState,
 };
 
 const PASS: &str = "correct horse";
@@ -81,8 +82,8 @@ async fn seeded(passphrase: Option<&str>) -> (MemoryBackend, LiveSyncClient<Memo
 
 #[tokio::test]
 async fn guide_and_listing_come_from_the_mirror() {
-    let (backend, _) = seeded(None).await;
-    let vault = start(&backend, None).await;
+    let (backend, _) = seeded(Some(PASS)).await;
+    let vault = start(&backend, Some(PASS)).await;
     assert!(vault.ready());
     assert_eq!(vault.note_count(), 5);
     assert_eq!(
@@ -94,7 +95,7 @@ async fn guide_and_listing_come_from_the_mirror() {
         .entries
         .iter()
         .map(|e| match e {
-            ListEntry::Folder { path, notes } => format!("{path}({notes})"),
+            ListEntry::Folder { path, notes, .. } => format!("{path}({notes})"),
             ListEntry::Note { path, .. } => path.clone(),
         })
         .collect();
@@ -102,7 +103,9 @@ async fn guide_and_listing_come_from_the_mirror() {
     assert_eq!(root.next_after, None);
 
     let work = vault.list(Some("Work/"), false, None, None).await.unwrap();
-    assert!(matches!(&work.entries[0], ListEntry::Folder { path, notes: 2 } if path == "Work/B/"));
+    assert!(
+        matches!(&work.entries[0], ListEntry::Folder { path, notes: 2, .. } if path == "Work/B/")
+    );
     assert!(matches!(&work.entries[1],
         ListEntry::Note { path, description: Some(d), .. } if path == "Work/a.md" && d == "The A note"));
 
@@ -131,15 +134,15 @@ async fn guide_and_listing_come_from_the_mirror() {
 
 #[tokio::test]
 async fn reads_come_in_windows_of_whole_lines() {
-    let backend = MemoryBackend::plaintext();
+    let backend = MemoryBackend::encrypted();
     // 1000 lines of 30 bytes: 645 of them fit in 20,000 bytes.
     let text: String = (1..=1000).map(|i| format!("{i:029}\n")).collect();
-    outside(&backend, None)
+    outside(&backend, Some(PASS))
         .await
         .put_note("long.md", &text)
         .await
         .unwrap();
-    let vault = start(&backend, None).await;
+    let vault = start(&backend, Some(PASS)).await;
     let head = vault.read("long.md", None, None).await.unwrap();
     assert_eq!(head.version, version(&text));
     assert_eq!((head.total_lines, head.first_line), (1000, 1));
@@ -177,8 +180,8 @@ async fn reads_come_in_windows_of_whole_lines() {
 
 #[tokio::test]
 async fn outline_lists_headings_and_front_matter_keys() {
-    let (backend, _) = seeded(None).await;
-    let vault = start(&backend, None).await;
+    let (backend, _) = seeded(Some(PASS)).await;
+    let vault = start(&backend, Some(PASS)).await;
     let outline = vault.outline("Work/a.md").await.unwrap();
     assert_eq!(outline.frontmatter_keys, ["description", "tags"]);
     assert_eq!(outline.headings.len(), 1);
@@ -195,8 +198,8 @@ async fn outline_lists_headings_and_front_matter_keys() {
 
 #[tokio::test]
 async fn an_edit_writes_through_and_updates_the_mirror_at_once() {
-    let (backend, client) = seeded(None).await;
-    let vault = start(&backend, None).await;
+    let (backend, client) = seeded(Some(PASS)).await;
+    let vault = start(&backend, Some(PASS)).await;
     backend.pause_feed(true);
     let before = vault.read("Work/a.md", None, None).await.unwrap();
     let result = vault
@@ -244,8 +247,8 @@ async fn an_edit_writes_through_and_updates_the_mirror_at_once() {
 
 #[tokio::test]
 async fn an_outside_change_the_mirror_has_not_seen_fails_as_a_version_mismatch() {
-    let (backend, client) = seeded(None).await;
-    let vault = start(&backend, None).await;
+    let (backend, client) = seeded(Some(PASS)).await;
+    let vault = start(&backend, Some(PASS)).await;
     backend.pause_feed(true);
     let seen = vault.read("Work/B/c.md", None, None).await.unwrap();
     client
@@ -274,13 +277,13 @@ async fn an_outside_change_the_mirror_has_not_seen_fails_as_a_version_mismatch()
 
 #[tokio::test]
 async fn edits_are_all_or_nothing_and_matches_must_be_unique() {
-    let backend = MemoryBackend::plaintext();
-    outside(&backend, None)
+    let backend = MemoryBackend::encrypted();
+    outside(&backend, Some(PASS))
         .await
         .put_note("n.md", "x one x two x\naaa\n")
         .await
         .unwrap();
-    let vault = start(&backend, None).await;
+    let vault = start(&backend, Some(PASS)).await;
     let v = vault.read("n.md", None, None).await.unwrap().version;
     let writes = backend.writes();
     assert_eq!(
@@ -338,9 +341,9 @@ async fn edits_are_all_or_nothing_and_matches_must_be_unique() {
 }
 
 #[tokio::test]
-async fn create_refuses_existing_and_soft_deleted_notes() {
-    let (backend, client) = seeded(None).await;
-    let vault = start(&backend, None).await;
+async fn create_refuses_existing_notes_and_writes_over_soft_deleted_ones() {
+    let (backend, client) = seeded(Some(PASS)).await;
+    let vault = start(&backend, Some(PASS)).await;
     let created = vault.create("New/n.md", "hello\n").await.unwrap();
     assert_eq!(created.version, version("hello\n"));
     assert_eq!(client.get_note("New/n.md").await.unwrap(), "hello\n");
@@ -357,10 +360,22 @@ async fn create_refuses_existing_and_soft_deleted_notes() {
         vault.read("Archive/old.md", None, None).await == Err(VaultError::NotFound)
     })
     .await;
-    assert_eq!(
-        vault.create("Archive/old.md", "again").await.unwrap_err(),
-        VaultError::SoftDeleted
-    );
+    let id = client.doc_id("Archive/old.md");
+    let deleted_rev = backend.document(&id).unwrap()["_rev"].clone();
+    vault.create("Archive/old.md", "again\n").await.unwrap();
+    let doc = backend.document(&id).unwrap();
+    assert!(doc.get("deleted").is_none());
+    let generation = |rev: &serde_json::Value| -> u64 {
+        rev.as_str()
+            .unwrap()
+            .split_once('-')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(generation(&doc["_rev"]), generation(&deleted_rev) + 1);
+    assert_eq!(client.get_note("Archive/old.md").await.unwrap(), "again\n");
     assert_eq!(
         vault
             .create("big.md", &"x".repeat(256 * 1024 + 1))
@@ -376,13 +391,13 @@ async fn create_refuses_existing_and_soft_deleted_notes() {
 
 #[tokio::test]
 async fn append_goes_to_the_end_or_the_end_of_a_section() {
-    let backend = MemoryBackend::plaintext();
-    let client = outside(&backend, None).await;
+    let backend = MemoryBackend::encrypted();
+    let client = outside(&backend, Some(PASS)).await;
     client
         .put_note("t.md", "# Tasks\n- one\n\n## Later\n- two\n# Done\n- three")
         .await
         .unwrap();
-    let vault = start(&backend, None).await;
+    let vault = start(&backend, Some(PASS)).await;
     let under = vault.append("t.md", "- new", Some("Tasks")).await.unwrap();
     assert_eq!(under.first_line, 6);
     let end = vault.append("t.md", "- last\n", None).await.unwrap();
@@ -403,23 +418,23 @@ async fn append_goes_to_the_end_or_the_end_of_a_section() {
 
 #[tokio::test]
 async fn append_retries_against_a_concurrent_change() {
-    let backend = MemoryBackend::plaintext();
-    let client = outside(&backend, None).await;
+    let backend = MemoryBackend::encrypted();
+    let client = outside(&backend, Some(PASS)).await;
     client.put_note("log.md", "first\n").await.unwrap();
-    let vault = start(&backend, None).await;
+    let vault = start(&backend, Some(PASS)).await;
     backend.pause_feed(true);
     client.put_note("log.md", "first\nsecond\n").await.unwrap();
     vault.append("log.md", "third", None).await.unwrap();
     assert_eq!(
         client.get_note("log.md").await.unwrap(),
-        "first\nsecond\nthird\n"
+        "first\nsecond\n\nthird\n"
     );
 }
 
 #[tokio::test]
 async fn the_feed_applies_updates_deletes_and_redeliveries() {
-    let (backend, client) = seeded(None).await;
-    let vault = start(&backend, None).await;
+    let (backend, client) = seeded(Some(PASS)).await;
+    let vault = start(&backend, Some(PASS)).await;
     client.put_note("Work/B/c.md", "gamma 2\n").await.unwrap();
     client.put_note("Fresh.md", "fresh\n").await.unwrap();
     eventually("the update", async || {
@@ -463,8 +478,8 @@ async fn the_feed_applies_updates_deletes_and_redeliveries() {
 
 #[tokio::test]
 async fn search_ranks_title_hits_first_and_matches_phrases() {
-    let backend = MemoryBackend::plaintext();
-    let client = outside(&backend, None).await;
+    let backend = MemoryBackend::encrypted();
+    let client = outside(&backend, Some(PASS)).await;
     for (path, content) in [
         ("Notes/budget.md", "plan\n"),
         ("Notes/many.md", "budget budget budget plan\n"),
@@ -478,7 +493,7 @@ async fn search_ranks_title_hits_first_and_matches_phrases() {
     ] {
         client.put_note(path, content).await.unwrap();
     }
-    let vault = start(&backend, None).await;
+    let vault = start(&backend, Some(PASS)).await;
     let hits = vault.search("BUDGET plan", None, None).await.unwrap();
     assert_eq!(hits.total, 6);
     let order: Vec<_> = hits.results.iter().map(|h| h.path.as_str()).collect();
@@ -555,10 +570,8 @@ async fn an_encrypted_vault_with_obfuscated_paths_mirrors_and_writes() {
         vault.read("Work/B/d.md", None, None).await == Err(VaultError::NotFound)
     })
     .await;
-    assert_eq!(
-        vault.create("Work/B/d.md", "x").await.unwrap_err(),
-        VaultError::SoftDeleted
-    );
+    vault.create("Work/B/d.md", "x").await.unwrap();
+    assert_eq!(client.get_note("Work/B/d.md").await.unwrap(), "x");
 }
 
 #[tokio::test]
@@ -597,8 +610,8 @@ async fn credentials_are_checked_before_anything_loads() {
 
 #[tokio::test]
 async fn operations_wait_for_the_first_load_and_then_give_up() {
-    let (backend, _) = seeded(None).await;
-    let vault = Vault::start(backend.clone(), None, options())
+    let (backend, _) = seeded(Some(PASS)).await;
+    let vault = Vault::start(backend.clone(), Some(PASS), options())
         .await
         .unwrap();
     // The load has not run yet on this single-threaded runtime.
@@ -615,9 +628,9 @@ async fn operations_wait_for_the_first_load_and_then_give_up() {
 }
 
 #[tokio::test]
-async fn a_failed_write_reports_the_database_as_unavailable() {
-    let (backend, _) = seeded(None).await;
-    let vault = start(&backend, None).await;
+async fn a_write_that_cannot_be_confirmed_says_so() {
+    let (backend, _) = seeded(Some(PASS)).await;
+    let vault = start(&backend, Some(PASS)).await;
     let v = vault.read("Work/B/c.md", None, None).await.unwrap().version;
     backend.set_unavailable(true);
     assert_eq!(
@@ -625,7 +638,7 @@ async fn a_failed_write_reports_the_database_as_unavailable() {
             .edit("Work/B/c.md", &v, &[edit("gamma", "x")])
             .await
             .unwrap_err(),
-        VaultError::Unavailable
+        VaultError::WriteUnconfirmed
     );
     backend.set_unauthorized(true);
     assert_eq!(
@@ -692,13 +705,15 @@ async fn an_encrypted_vault_without_notes_accepts_any_passphrase() {
     assert_eq!(vault.note_count(), 0);
     // Without the encrypt setting and without notes, nothing marks it encrypted.
     backend.set_encrypt_setting(None);
-    assert!(Vault::start(backend.clone(), None, options()).await.is_ok());
+    assert!(Vault::start(backend.clone(), Some(PASS), options())
+        .await
+        .is_ok());
 }
 
 #[tokio::test]
 async fn the_first_load_lists_ids_and_fetches_bodies_in_batches() {
-    let backend = MemoryBackend::plaintext();
-    let client = outside(&backend, None).await;
+    let backend = MemoryBackend::encrypted();
+    let client = outside(&backend, Some(PASS)).await;
     // More notes than one page of IDs, and a chunked note.
     for i in 0..1050 {
         client
@@ -711,12 +726,12 @@ async fn the_first_load_lists_ids_and_fetches_bodies_in_batches() {
         .put_note_with_chunk_size("Long.md", &long, 1000)
         .await
         .unwrap();
-    assert!(
-        backend.document(&client.doc_id("Long.md")).unwrap()["children"]
-            .as_array()
-            .is_some_and(|c| c.len() > 1)
-    );
-    let vault = start(&backend, None).await;
+    let chunks = backend
+        .list_document_ids(Some("h:"), Some("h:\u{fff0}"), 10_000)
+        .await
+        .unwrap();
+    assert!(chunks.len() > 1051, "{}", chunks.len());
+    let vault = start(&backend, Some(PASS)).await;
     assert_eq!(vault.note_count(), 1051);
     assert_eq!(
         vault.read("Long.md", None, Some(1)).await.unwrap().version,
@@ -729,20 +744,29 @@ async fn the_first_load_lists_ids_and_fetches_bodies_in_batches() {
 
 #[tokio::test]
 async fn the_feed_never_puts_an_older_revision_over_a_local_write() {
-    let (backend, _) = seeded(None).await;
-    let vault = start(&backend, None).await;
-    let id = outside(&backend, None).await.doc_id("Work/B/c.md");
-    let old = backend.document(&id).unwrap();
+    let (backend, _) = seeded(Some(PASS)).await;
+    let vault = start(&backend, Some(PASS)).await;
+    let id = outside(&backend, Some(PASS)).await.doc_id("Work/B/c.md");
     let v = vault.read("Work/B/c.md", None, None).await.unwrap().version;
+    // The feed starts fetching the document, and the fetch reads it as it
+    // was before the edit below but answers after it.
+    backend.hold_next_bulk_get();
+    backend.redeliver(&id);
+    eventually("the feed's fetch", async || backend.bulk_get_held()).await;
     let edited = vault
         .edit("Work/B/c.md", &v, &[edit("gamma", "GAMMA")])
         .await
         .unwrap();
-    // The feed now fetches the document as it was before the edit.
-    backend.replace_document(&id, old);
-    backend.redeliver(&id);
-    backend.redeliver(&id);
-    let marker = outside(&backend, None).await;
+    // No later change reaches the mirror until the stale fetch is applied.
+    backend.pause_feed(true);
+    backend.release_bulk_get();
+    settle().await;
+    assert_eq!(
+        vault.read("Work/B/c.md", None, None).await.unwrap().version,
+        edited.version
+    );
+    backend.pause_feed(false);
+    let marker = outside(&backend, Some(PASS)).await;
     marker.put_note("Marker.md", "m").await.unwrap();
     eventually("the marker", async || {
         vault.read("Marker.md", None, None).await.is_ok()
@@ -751,4 +775,513 @@ async fn the_feed_never_puts_an_older_revision_over_a_local_write() {
     let now = vault.read("Work/B/c.md", None, None).await.unwrap();
     assert_eq!(now.version, edited.version);
     assert_eq!(now.content, "GAMMA");
+}
+
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(800)).await;
+}
+
+/// CouchDB settles a conflict on the leaf that was not winning, so the
+/// winner's revision sorts below the one the mirror holds.
+#[tokio::test]
+async fn a_conflict_winner_with_a_lower_revision_reaches_the_mirror() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    c.put_note("a.md", "the phone's text\n").await.unwrap();
+    let id = c.doc_id("a.md");
+    let phone_branch = b.document(&id).unwrap();
+    c.put_note("a.md", "our text\n").await.unwrap();
+    let v = start(&b, Some(PASS)).await;
+    assert_eq!(
+        v.read("a.md", None, None).await.unwrap().content,
+        "our text"
+    );
+    let mut doc = phone_branch;
+    let held = b.document(&id).unwrap()["_rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let generation = held.split_once('-').unwrap().0;
+    doc["_rev"] = format!("{generation}-00000000").into();
+    b.replace_document(&id, doc);
+    b.redeliver(&id);
+    eventually("the conflict winner", async || {
+        v.read("a.md", None, None).await.map(|r| r.content) == Ok("the phone's text".into())
+    })
+    .await;
+    let r = v.read("a.md", None, None).await.unwrap();
+    v.edit("a.md", &r.version, &[edit("phone's", "phone")])
+        .await
+        .unwrap();
+    assert_eq!(c.get_note("a.md").await.unwrap(), "the phone text\n");
+}
+
+/// A path given in decomposed Unicode names the note stored in composed
+/// form, and writes keep the stored document and spelling.
+#[tokio::test]
+async fn paths_in_another_unicode_form_name_the_same_note() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    let nfc = "Caf\u{e9}.md";
+    let nfd = "Cafe\u{301}.md";
+    c.put_note(nfc, "original\n").await.unwrap();
+    let v = start(&b, Some(PASS)).await;
+    assert_eq!(
+        v.create(nfd, "duplicate\n").await.unwrap_err(),
+        VaultError::AlreadyExists
+    );
+    let r = v.read(nfd, None, None).await.unwrap();
+    v.edit(nfd, &r.version, &[edit("original", "edited")])
+        .await
+        .unwrap();
+    v.append(nfd, "more", None).await.unwrap();
+    assert_eq!(c.get_note(nfc).await.unwrap(), "edited\n\nmore\n");
+    assert_eq!(v.note_count(), 1);
+    assert_eq!(
+        b.list_document_ids(Some("f:"), Some("f:\u{fff0}"), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Writes go to the document the note was read from, even when the path
+/// would derive another ID (a note stored under an ID LiveSync derived
+/// differently).
+#[tokio::test]
+async fn writes_use_the_document_the_note_came_from() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    c.put_note("Seed.md", "x\n").await.unwrap();
+    let derived = c.doc_id("Odd.md");
+    c.put_note("Odd.md", "odd\n").await.unwrap();
+    let mut doc = b.document(&derived).unwrap();
+    let other = "f:0000000000000000000000000000000000000000000000000000000000000000";
+    doc.as_object_mut().unwrap().remove("_rev");
+    b.put_document(other, None, doc).await.unwrap();
+    b.delete_document(&derived).await.unwrap();
+    let v = start(&b, Some(PASS)).await;
+    let r = v.read("Odd.md", None, None).await.unwrap();
+    v.edit("Odd.md", &r.version, &[edit("odd", "even")])
+        .await
+        .unwrap();
+    assert!(b.document(&derived).is_none());
+    assert!(b.document(other).unwrap()["_rev"]
+        .as_str()
+        .unwrap()
+        .starts_with("2-"));
+}
+
+/// The document this crate writes for a note is the one LiveSync writes.
+#[tokio::test]
+async fn created_notes_have_livesyncs_shape() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    c.put_note("seed.md", "x\n").await.unwrap();
+    let v = start(&b, Some(PASS)).await;
+    v.create("n.md", "# Title\n\nSome text.\n").await.unwrap();
+    let doc = b.document(&c.doc_id("n.md")).unwrap();
+    assert_eq!(doc["type"], "plain");
+    for absent in ["data", "e_", "datatype", "deleted"] {
+        assert!(doc.get(absent).is_none(), "{absent}");
+    }
+    assert_eq!(doc["eden"], serde_json::json!({}));
+    assert_eq!(doc["children"], serde_json::json!([]));
+}
+
+/// Notes in the shape this crate wrote before are listed, read, and
+/// rewritten in LiveSync's shape by an edit.
+#[tokio::test]
+async fn old_shape_notes_are_listed_and_fixed_by_an_edit() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    c.put_note("new.md", "fine\n").await.unwrap();
+    c.put_note("old.md", "old shape\n").await.unwrap();
+    let id = c.doc_id("old.md");
+    let mut doc = b.document(&id).unwrap();
+    doc["type"] = "newnote".into();
+    doc["data"] = "".into();
+    doc["e_"] = true.into();
+    b.replace_document(&id, doc);
+    let v = start(&b, Some(PASS)).await;
+    assert_eq!(v.legacy_shape_paths(), vec!["old.md".to_string()]);
+    let r = v.read("old.md", None, None).await.unwrap();
+    assert_eq!(r.content, "old shape");
+    v.edit("old.md", &r.version, &[edit("old shape", "new shape")])
+        .await
+        .unwrap();
+    let doc = b.document(&id).unwrap();
+    assert_eq!(doc["type"], "plain");
+    assert!(doc.get("data").is_none() && doc.get("e_").is_none());
+    eventually("the rewrite to reach the mirror", async || {
+        v.legacy_shape_paths().is_empty()
+    })
+    .await;
+}
+
+/// A note already over the size limit can be edited to shrink.
+#[tokio::test]
+async fn an_oversized_note_can_be_shrunk() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    let big = format!("remove me\n{}", "y".repeat(300 * 1024));
+    c.put_note("big.md", &big).await.unwrap();
+    let v = start(&b, Some(PASS)).await;
+    let r = v.read("big.md", None, Some(1)).await.unwrap();
+    v.edit("big.md", &r.version, &[edit("remove me\n", "")])
+        .await
+        .unwrap();
+    assert_eq!(
+        c.get_note("big.md").await.unwrap(),
+        big["remove me\n".len()..]
+    );
+}
+
+/// A note whose chunks are missing at the first load comes in once they
+/// arrive.
+#[tokio::test]
+async fn a_note_loads_when_its_late_chunks_arrive() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    c.put_note("seed.md", "x\n").await.unwrap();
+    let seed_chunks = b
+        .list_document_ids(Some("h:"), Some("h:\u{fff0}"), 100)
+        .await
+        .unwrap();
+    c.put_note("late.md", "late text\n").await.unwrap();
+    let saved: Vec<_> = b
+        .list_document_ids(Some("h:"), Some("h:\u{fff0}"), 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|i| !seed_chunks.contains(i))
+        .map(|i| (i.clone(), b.document(&i).unwrap()))
+        .collect();
+    for (i, _) in &saved {
+        b.delete_document(i).await.unwrap();
+    }
+    let v = start(&b, Some(PASS)).await;
+    assert_eq!(
+        v.read("late.md", None, None).await.unwrap_err(),
+        VaultError::NotFound
+    );
+    assert_eq!(v.status().undecodable_notes, 1);
+    for (i, mut d) in saved {
+        d.as_object_mut().unwrap().remove("_rev");
+        b.put_document(&i, None, d).await.unwrap();
+    }
+    eventually("the late note", async || {
+        v.read("late.md", None, None).await.is_ok()
+    })
+    .await;
+    eventually("the status", async || v.status().undecodable_notes == 0).await;
+}
+
+/// Appending to a CRLF note keeps CRLF throughout.
+#[tokio::test]
+async fn append_into_a_crlf_note_keeps_crlf() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    c.put_note("crlf.md", "a\r\nb\r\n").await.unwrap();
+    let v = start(&b, Some(PASS)).await;
+    v.append("crlf.md", "c\nd", None).await.unwrap();
+    let text = c.get_note("crlf.md").await.unwrap();
+    assert!(!text.replace("\r\n", "").contains('\n'), "{text:?}");
+}
+
+/// A write whose response was lost but which reached the database counts
+/// as done, and an append is never made twice.
+#[tokio::test]
+async fn a_write_with_a_lost_response_is_confirmed_by_reading_it_back() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    c.put_note("log.md", "first\n").await.unwrap();
+    let v = start(&b, Some(PASS)).await;
+    b.lose_write_responses(1);
+    let appended = v.append("log.md", "second", None).await.unwrap();
+    assert_eq!(c.get_note("log.md").await.unwrap(), "first\n\nsecond\n");
+    assert_eq!(appended.version, version("first\n\nsecond\n"));
+    b.lose_write_responses(1);
+    v.create("new.md", "n\n").await.unwrap();
+    let r = v.read("new.md", None, None).await.unwrap();
+    b.lose_write_responses(1);
+    v.edit("new.md", &r.version, &[edit("n", "m")])
+        .await
+        .unwrap();
+    assert_eq!(c.get_note("new.md").await.unwrap(), "m\n");
+}
+
+/// The guide note is read-only through the tools, in any spelling.
+#[tokio::test]
+async fn the_guide_cannot_be_changed() {
+    let (backend, _) = seeded(Some(PASS)).await;
+    let vault = start(&backend, Some(PASS)).await;
+    let v = vault.read("AGENTS.md", None, None).await.unwrap().version;
+    for path in ["AGENTS.md", "agents.md", "Agents.md"] {
+        assert_eq!(
+            vault.append(path, "x", None).await.unwrap_err(),
+            VaultError::ProtectedNote
+        );
+        assert_eq!(
+            vault.create(path, "x").await.unwrap_err(),
+            VaultError::ProtectedNote
+        );
+        assert_eq!(
+            vault
+                .edit(path, &v, &[edit("Plans", "x")])
+                .await
+                .unwrap_err(),
+            VaultError::ProtectedNote
+        );
+    }
+    assert!(vault.create("Work/AGENTS.md", "x").await.is_ok());
+}
+
+/// Settings that change how IDs are derived or notes stored make the vault
+/// read-only, and an unencrypted vault is read-only too.
+#[tokio::test]
+async fn unsupported_settings_make_the_vault_read_only() {
+    let plain = MemoryBackend::plaintext();
+    outside(&plain, None)
+        .await
+        .put_note("p.md", "plain\n")
+        .await
+        .unwrap();
+    let v = start(&plain, None).await;
+    assert_eq!(v.read("p.md", None, None).await.unwrap().content, "plain");
+    assert!(matches!(
+        v.create("q.md", "x").await,
+        Err(VaultError::ReadOnly { .. })
+    ));
+    assert!(v.status().read_only.is_some());
+
+    for change in 0..2 {
+        let (b, _) = seeded(Some(PASS)).await;
+        b.edit_tweaks(|t| match change {
+            0 => t.handle_filename_case_sensitive = Some(true),
+            _ => t.id_derivation_version = Some(1),
+        });
+        let v = start(&b, Some(PASS)).await;
+        assert!(v.read("Work/a.md", None, None).await.is_ok());
+        let r = v.append("Work/a.md", "x", None).await.unwrap_err();
+        assert!(matches!(r, VaultError::ReadOnly { .. }), "{change}: {r:?}");
+    }
+    let (b, _) = seeded(Some(PASS)).await;
+    b.edit_tweaks(|t| t.use_path_obfuscation = Some(false));
+    assert!(matches!(
+        Vault::start(b.clone(), Some(PASS), options()).await.err(),
+        Some(VaultError::Unsupported { .. })
+    ));
+    b.edit_tweaks(|t| {
+        t.use_path_obfuscation = Some(true);
+        t.e2ee_algorithm = Some("forceV1".into());
+    });
+    assert!(matches!(
+        Vault::start(b.clone(), Some(PASS), options()).await.err(),
+        Some(VaultError::Unsupported { .. })
+    ));
+    b.edit_tweaks(|t| t.e2ee_algorithm = Some("v2".into()));
+    assert!(start(&b, Some(PASS)).await.read_only().is_none());
+}
+
+/// The feed being refused stops sync and says so; repeated other failures
+/// mark the vault stalled until the feed recovers.
+#[tokio::test]
+async fn status_reports_refused_credentials_and_stalls() {
+    let (b, _) = seeded(Some(PASS)).await;
+    let v = start(&b, Some(PASS)).await;
+    let status = v.status();
+    assert_eq!(status.state, VaultState::Ready);
+    assert_eq!(status.notes, v.note_count());
+    assert!(status
+        .last_sync
+        .as_deref()
+        .is_some_and(|t| t.ends_with('Z')));
+    b.set_unavailable(true);
+    eventually("the stall", async || {
+        v.status().state == VaultState::Stalled
+    })
+    .await;
+    b.set_unavailable(false);
+    eventually("the recovery", async || {
+        v.status().state == VaultState::Ready
+    })
+    .await;
+    b.set_unauthorized(true);
+    eventually("the refusal", async || {
+        v.status().state == VaultState::CredentialsRejected
+    })
+    .await;
+    b.set_unauthorized(false);
+    settle().await;
+    assert_eq!(v.status().state, VaultState::CredentialsRejected);
+    assert_eq!(
+        v.read("Work/a.md", None, None).await.unwrap_err(),
+        VaultError::CredentialsRejected
+    );
+}
+
+/// A search with no full match names the terms no note has, and offers
+/// notes lacking just one term.
+#[tokio::test]
+async fn a_search_without_matches_explains_itself() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    c.put_note("Trip.md", "Packing list for the trip to Oslo\n")
+        .await
+        .unwrap();
+    c.put_note("Budget.md", "Budget for Oslo\n").await.unwrap();
+    let v = start(&b, Some(PASS)).await;
+    let r = v.search("oslo packing zanzibar", None, None).await.unwrap();
+    assert_eq!(r.total, 0);
+    assert_eq!(r.unmatched_terms, vec!["zanzibar".to_string()]);
+    assert_eq!(r.results.len(), 1);
+    assert!(r.results[0].partial);
+    assert_eq!(r.results[0].missing_term.as_deref(), Some("zanzibar"));
+    let r = v.search("oslo", None, None).await.unwrap();
+    assert!(r.unmatched_terms.is_empty() && r.results.iter().all(|h| !h.partial));
+    assert!(r.results[0].mtime.ends_with('Z'));
+    let r = v.search("nothing here", None, None).await.unwrap();
+    assert!(r.results.is_empty());
+    assert_eq!(
+        r.unmatched_terms,
+        vec!["nothing".to_string(), "here".to_string()]
+    );
+}
+
+/// A listing can be sorted by modification time, newest first.
+#[tokio::test]
+async fn list_sorts_by_modification_time() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    for name in ["a.md", "F/x.md", "b.md"] {
+        c.put_note(name, "x\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let v = start(&b, Some(PASS)).await;
+    let paths = |page: &obsidian_vault::ListPage| -> Vec<String> {
+        page.entries
+            .iter()
+            .map(|e| match e {
+                ListEntry::Folder { path, .. } | ListEntry::Note { path, .. } => path.clone(),
+            })
+            .collect()
+    };
+    let page = v
+        .list_sorted(None, false, Some(2), None, ListSort::Modified)
+        .await
+        .unwrap();
+    assert_eq!(paths(&page), ["b.md", "F/"]);
+    let rest = v
+        .list_sorted(
+            None,
+            false,
+            Some(2),
+            page.next_after.as_deref(),
+            ListSort::Modified,
+        )
+        .await
+        .unwrap();
+    assert_eq!(paths(&rest), ["a.md"]);
+    let by_path = v.list(None, false, None, None).await.unwrap();
+    assert_eq!(paths(&by_path), ["F/", "a.md", "b.md"]);
+    match &by_path.entries[1] {
+        ListEntry::Note { mtime, .. } => assert!(mtime.ends_with('Z')),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A rebuild lock or a new encryption salt stops writes (once the settings
+/// are checked again), and the status says why.
+#[tokio::test]
+async fn a_rebuild_stops_writes() {
+    let (b, _) = seeded(Some(PASS)).await;
+    let v = Vault::start(
+        b.clone(),
+        Some(PASS),
+        VaultOptions {
+            settings_recheck: Duration::ZERO,
+            ..options()
+        },
+    )
+    .await
+    .unwrap();
+    v.wait_ready(Duration::from_secs(5)).await.unwrap();
+    v.append("Work/a.md", "one", None).await.unwrap();
+    b.edit_settings(|s| s.locked = true);
+    assert!(matches!(
+        v.append("Work/a.md", "two", None).await,
+        Err(VaultError::ReadOnly { .. })
+    ));
+    assert!(v.status().read_only.is_some_and(|r| r.contains("rebuild")));
+    b.edit_settings(|s| s.locked = false);
+    v.append("Work/a.md", "three", None).await.unwrap();
+    assert!(v.status().read_only.is_none());
+    b.edit_settings(|s| s.pbkdf2salt = "AAAAAAAAAAAAAAAAAAAAAA==".into());
+    let error = v.create("n.md", "x").await.unwrap_err();
+    assert!(
+        matches!(&error, VaultError::ReadOnly { reason } if reason.contains("rebuilt")),
+        "{error:?}"
+    );
+    // A connection opened while the vault is locked starts read-only.
+    let (b, _) = seeded(Some(PASS)).await;
+    b.edit_settings(|s| s.locked = true);
+    let v = start(&b, Some(PASS)).await;
+    assert!(v.read_only().is_some());
+}
+
+/// A hard deletion reported by the same long poll as a local write still
+/// removes the note.
+#[tokio::test]
+async fn a_hard_deletion_right_after_a_local_write_is_applied() {
+    let (b, c) = seeded(Some(PASS)).await;
+    let v = start(&b, Some(PASS)).await;
+    let r = v.read("Work/B/c.md", None, None).await.unwrap();
+    v.edit("Work/B/c.md", &r.version, &[edit("gamma", "GAMMA")])
+        .await
+        .unwrap();
+    b.delete_document(&c.doc_id("Work/B/c.md")).await.unwrap();
+    eventually("the deletion", async || {
+        v.read("Work/B/c.md", None, None).await == Err(VaultError::NotFound)
+    })
+    .await;
+}
+
+/// A passphrase with characters outside ASCII works end to end.
+#[tokio::test]
+async fn a_non_ascii_passphrase_works() {
+    let b = MemoryBackend::encrypted();
+    let pass = Some("pässwörd 日本");
+    outside(&b, pass)
+        .await
+        .put_note("a.md", "x\n")
+        .await
+        .unwrap();
+    let v = Vault::start(b.clone(), pass, options()).await.unwrap();
+    v.wait_ready(Duration::from_secs(5)).await.unwrap();
+    v.append("a.md", "y", None).await.unwrap();
+    assert_eq!(
+        outside(&b, pass).await.get_note("a.md").await.unwrap(),
+        "x\n\ny\n"
+    );
+    assert_eq!(
+        Vault::start(b.clone(), Some("pässwörd 日"), options())
+            .await
+            .err(),
+        Some(VaultError::CredentialsRejected)
+    );
+}
+
+#[tokio::test]
+async fn searches_are_limited_in_terms() {
+    let (b, _) = seeded(Some(PASS)).await;
+    let v = start(&b, Some(PASS)).await;
+    let many: Vec<String> = (0..21).map(|i| format!("t{i}")).collect();
+    assert!(matches!(
+        v.search(&many.join(" "), None, None).await,
+        Err(VaultError::InvalidArgument(_))
+    ));
+    // Repeated terms count once.
+    assert!(v.search(&"plan ".repeat(40), None, None).await.is_ok());
 }

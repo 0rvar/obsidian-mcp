@@ -5,14 +5,11 @@ use thiserror::Error;
 /// URLs or secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VaultError {
-    #[error("No note exists at that path. Find the right path with list or search.")]
+    #[error("No note exists at that path. Paths are exact, including letter case and the .md extension; find the right one with list or search.")]
     NotFound,
 
     #[error("A note already exists at that path. Read it and edit or append to it, or choose another path.")]
     AlreadyExists,
-
-    #[error("A deleted note still occupies that path in the vault's sync history, so a new note cannot be created there. Choose another path, or ask the user to restore or purge the deleted note in Obsidian.")]
-    SoftDeleted,
 
     #[error("The note changed since it was read; its current version is {current_version}. Read it again and redo the change against the new text with that version.")]
     VersionMismatch { current_version: String },
@@ -37,9 +34,21 @@ pub enum VaultError {
     InvalidArgument(String),
 
     #[error(
-        "The note would exceed the 256 KiB size limit. Put the content in a separate note instead."
+        "The note would grow past the 256 KiB size limit. Put the new content in a separate note instead."
     )]
     TooLarge,
+
+    #[error("AGENTS.md at the vault root is the guide for these tools; the owner edits it in Obsidian. Leave it unchanged, and tell the user what you would change.")]
+    ProtectedNote,
+
+    #[error("This vault is read-only through these tools: {reason}. Reading and searching work; tell the user that changes have to be made in Obsidian.")]
+    ReadOnly { reason: String },
+
+    #[error("This vault cannot be opened by these tools: {reason}. Tell the user.")]
+    Unsupported { reason: String },
+
+    #[error("The vault could not confirm the write, which may still have been saved. Read the note before trying again, so the change is not made twice.")]
+    WriteUnconfirmed,
 
     #[error("The vault is still loading. Try again in a few seconds.")]
     NotReady,

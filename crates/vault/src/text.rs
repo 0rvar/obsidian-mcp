@@ -26,7 +26,7 @@ impl LineIndex {
     }
 }
 
-/// An ATX heading outside front matter and fenced code.
+/// A heading (ATX or setext) outside front matter and fenced code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heading {
     pub level: u8,
@@ -95,11 +95,45 @@ fn atx_heading(line: &str) -> Option<(u8, String)> {
     Some((level as u8, text.to_string()))
 }
 
-/// The note's ATX headings, skipping front matter and fenced code blocks.
+/// The level a setext underline gives the line above it: 1 for `=`, 2 for
+/// `-` (at least two, so a lone `-`, an empty list item, is not one).
+fn setext_underline(line: &str) -> Option<u8> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let marks = trimmed.trim_end();
+    let c = marks.chars().next()?;
+    let level = match c {
+        '=' => 1,
+        '-' if marks.len() >= 2 => 2,
+        _ => return None,
+    };
+    marks.chars().all(|x| x == c).then_some(level)
+}
+
+/// Whether a line can be the one-line paragraph a setext underline turns
+/// into a heading: not a list item, quote, table row or indented code.
+fn paragraph_line(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    !trimmed.is_empty()
+        && line.len() - trimmed.len() <= 3
+        && !trimmed.starts_with(['>', '|', '\t'])
+        && !crate::edit::is_list_item(trimmed)
+}
+
+/// The note's headings, ATX (`# Title`) and setext (a one-line paragraph
+/// underlined with `===` or `---`), skipping front matter and fenced code
+/// blocks.
 pub fn headings(content: &str) -> Vec<Heading> {
     let skip = front_matter_lines(content);
     let mut open: Option<(char, usize)> = None;
     let mut found = Vec::new();
+    // A one-line paragraph that a setext underline could make a heading:
+    // (line index, start offset, text).
+    let mut candidate: Option<(usize, usize, &str)> = None;
+    // Whether the previous line ended a block (start, blank, heading, fence).
+    let mut boundary = true;
     for (i, (start, line)) in lines_with_offsets(content).enumerate() {
         if i < skip {
             continue;
@@ -112,6 +146,8 @@ pub fn headings(content: &str) -> Vec<Heading> {
                 }
                 _ => {}
             }
+            candidate = None;
+            boundary = true;
             continue;
         }
         if open.is_some() {
@@ -124,7 +160,24 @@ pub fn headings(content: &str) -> Vec<Heading> {
                 line: i + 1,
                 start,
             });
+            candidate = None;
+            boundary = true;
+            continue;
         }
+        if let (Some((at, from, text)), Some(level)) = (candidate, setext_underline(line)) {
+            found.push(Heading {
+                level,
+                text: text.trim().to_string(),
+                line: at + 1,
+                start: from,
+            });
+            candidate = None;
+            boundary = true;
+            continue;
+        }
+        let blank = line.trim().is_empty();
+        candidate = (boundary && paragraph_line(line)).then_some((i, start, line));
+        boundary = blank;
     }
     found
 }
@@ -179,6 +232,19 @@ mod tests {
         assert_eq!(index.line_of(2), 1);
         assert_eq!(index.line_of(3), 2);
         assert_eq!(index.line_of(6), 3);
+    }
+
+    #[test]
+    fn setext_headings_are_headings() {
+        let note = "Title\n=====\n\nSection\n---\ntext\n\n- item\n--\n\none\ntwo\n---\n\n---\n";
+        let found: Vec<_> = headings(note)
+            .into_iter()
+            .map(|h| (h.level, h.text, h.line, h.start))
+            .collect();
+        assert_eq!(
+            found,
+            vec![(1, "Title".into(), 1, 0), (2, "Section".into(), 4, 13)]
+        );
     }
 
     #[test]

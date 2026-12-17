@@ -32,7 +32,7 @@ fn parse_frontmatter(content: &str) -> Option<Frontmatter> {
     match serde_yaml::from_str(raw) {
         Ok(fm) => Some(fm),
         Err(e) => {
-            trace!(error = %e, yaml = %raw, "Failed to parse frontmatter YAML");
+            trace!(error = %e, "Failed to parse frontmatter YAML");
             None
         }
     }
@@ -40,12 +40,9 @@ fn parse_frontmatter(content: &str) -> Option<Frontmatter> {
 
 /// Check if markdown content has a specific tag in YAML frontmatter
 pub fn has_tag(content: &str, tag: &str) -> bool {
-    let Some(frontmatter) = extract_frontmatter(content) else {
+    if extract_frontmatter(content).is_none() {
         return false;
-    };
-
-    trace!(frontmatter = %frontmatter, tag = %tag, "Checking frontmatter for tag");
-
+    }
     parse_frontmatter(content)
         .map(|fm| fm.tags.contains(tag))
         .unwrap_or(false)

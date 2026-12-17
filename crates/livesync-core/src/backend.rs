@@ -38,8 +38,11 @@ pub trait SyncBackend: Send + Sync {
     /// Fetch a single document by ID.
     async fn get_document(&self, doc_id: &str) -> Result<serde_json::Value, Self::Error>;
 
-    /// Fetch multiple documents by ID (for chunk fetching).
-    /// Returns a map of doc_id -> document JSON.
+    /// Fetch the current (winning) revision of several documents by ID.
+    /// Returns a map of doc_id -> document JSON; a document that does not
+    /// exist or whose winning revision is a deletion is left out. Any other
+    /// per-document failure fails the whole call, so absence is never
+    /// guessed from an error.
     async fn bulk_get_documents(
         &self,
         doc_ids: &[String],

@@ -1,5 +1,7 @@
 //! Which vault paths the tools accept.
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::error::{Result, VaultError};
 
 const MAX_PATH_BYTES: usize = 4096;
@@ -26,13 +28,22 @@ fn check(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// A path the tools may read or write: canonical and ending in `.md`.
-pub fn note_path(path: &str) -> Result<()> {
-    check(path)?;
+/// `path` in Unicode Normalization Form C. Obsidian and LiveSync name
+/// files in NFC, so a path typed in another form (decomposed accents, as
+/// macOS and some keyboards produce) means the same note.
+pub fn nfc(path: &str) -> String {
+    path.nfc().collect()
+}
+
+/// A path the tools may read or write, canonical and ending in `.md`,
+/// returned in NFC (see [`nfc`]).
+pub fn note_path(path: &str) -> Result<String> {
+    let path = nfc(path);
+    check(&path)?;
     if !path.ends_with(".md") {
         return Err(VaultError::InvalidPath("note paths must end in .md".into()));
     }
-    Ok(())
+    Ok(path)
 }
 
 /// Whether a stored note belongs in the mirror: the tools could not name
@@ -41,10 +52,18 @@ pub fn is_note_path(path: &str) -> bool {
     note_path(path).is_ok()
 }
 
+/// Whether `path` (already in NFC) is the vault guide, `AGENTS.md` at the
+/// root, in any letter case: LiveSync's default IDs ignore case, so every
+/// spelling names the same document.
+pub fn is_guide_path(path: &str) -> bool {
+    path.to_lowercase() == "agents.md"
+}
+
 /// A folder argument as a prefix to match paths against: `""` for the
 /// vault root, else the folder with one trailing `/`.
 pub fn folder_prefix(folder: Option<&str>) -> Result<String> {
-    let folder = folder.unwrap_or("");
+    let folder = nfc(folder.unwrap_or(""));
+    let folder = folder.as_str();
     if folder.is_empty() {
         return Ok(String::new());
     }
@@ -76,6 +95,16 @@ mod tests {
             assert!(note_path(path).is_err(), "{path:?}");
         }
         assert!(note_path("Work/My project/Åäö.md").is_ok());
+    }
+
+    #[test]
+    fn paths_are_compared_in_nfc() {
+        assert_eq!(note_path("Cafe\u{301}.md").unwrap(), "Caf\u{e9}.md");
+        assert_eq!(folder_prefix(Some("Cafe\u{301}")).unwrap(), "Caf\u{e9}/");
+        assert!(
+            is_guide_path("AGENTS.md") && is_guide_path("agents.md") && is_guide_path("Agents.MD")
+        );
+        assert!(!is_guide_path("Work/AGENTS.md"));
     }
 
     #[test]

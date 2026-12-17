@@ -172,6 +172,21 @@ pub struct TweakValues {
     pub max_age_in_eden: usize,
     #[serde(rename = "customChunkSize")]
     pub custom_chunk_size: usize,
+    /// IDs keep the path's case when true; LiveSync's default (false or
+    /// absent) lowercases them.
+    #[serde(rename = "handleFilenameCaseSensitive")]
+    pub handle_filename_case_sensitive: Option<bool>,
+    /// 0 or absent: `f:` IDs from the passphrase hash; 1: HMAC with a
+    /// separate ID key.
+    #[serde(rename = "idDerivationVersion")]
+    pub id_derivation_version: Option<u64>,
+    /// 0 or absent: paths as given; 1: NFC before deriving IDs.
+    #[serde(rename = "pathNormalizationVersion")]
+    pub path_normalization_version: Option<u64>,
+    /// `v2` or absent: HKDF encryption with `/\:` path metadata; `""` (V1)
+    /// and `forceV1` use the older scheme.
+    #[serde(rename = "E2EEAlgorithm")]
+    pub e2ee_algorithm: Option<String>,
 }
 
 /// Milestone document for device coordination.
@@ -192,6 +207,9 @@ pub struct RemoteSettings {
     pub protocol_version: Option<u32>,
     /// Tweak values from milestone
     pub tweak_values: TweakValues,
+    /// The milestone is locked: a device is rebuilding the remote database,
+    /// and LiveSync stops every device it has not accepted from syncing.
+    pub locked: bool,
 }
 
 /// Note metadata for listing
@@ -213,6 +231,9 @@ pub struct Change {
     /// The document was removed (a CouchDB tombstone, not LiveSync's
     /// soft-delete flag, which arrives as an ordinary change).
     pub deleted: bool,
+    /// The document's winning revision after the change (for a removal,
+    /// the tombstone's), when the feed reports it.
+    pub rev: Option<String>,
 }
 
 /// One page of a changes feed.
@@ -234,6 +255,9 @@ pub struct NoteDocument {
     pub mtime: i64,
     /// LiveSync's soft-delete flag; such a note has no content.
     pub deleted: bool,
+    /// Stored in a shape LiveSync itself never writes for markdown (see
+    /// `LiveSyncClient::decode_note_documents`); rewriting the note fixes it.
+    pub legacy_shape: bool,
     pub content: Option<String>,
 }
 

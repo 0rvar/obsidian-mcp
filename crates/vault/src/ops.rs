@@ -2,17 +2,18 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use livesync_core::{content_hash, LiveSyncError, SyncBackend, WriteCondition};
 use serde::Serialize;
 
 use crate::edit::{self, ChangeContext, Edit};
 use crate::error::{Result, VaultError};
-use crate::mirror::VERSION_LEN;
-use crate::paths::{folder_prefix, is_note_path, note_path};
-use crate::search::{parse_query, score, Snippet};
+use crate::mirror::{Note, VERSION_LEN};
+use crate::paths::{folder_prefix, is_guide_path, is_note_path, nfc, note_path};
+use crate::search::{parse_query, score, terms_present, Snippet};
 use crate::text::{front_matter_keys, headings, lines};
-use crate::{backend_error, client_error, Vault, MAX_NOTE_BYTES};
+use crate::{backend_error, client_error, remote_write_block, rfc3339_ms, Vault, MAX_NOTE_BYTES};
 
 /// The note at the vault root holding the user's standing instructions.
 const GUIDE_PATH: &str = "AGENTS.md";
@@ -20,6 +21,8 @@ const LIST_DEFAULT: usize = 100;
 const LIST_MAX: usize = 200;
 const SEARCH_DEFAULT: usize = 10;
 const SEARCH_MAX: usize = 50;
+/// The most distinct terms one search may have.
+const SEARCH_MAX_TERMS: usize = 20;
 /// The most lines one read returns.
 const READ_MAX_LINES: usize = 2000;
 /// The most content bytes one read returns (always at least one whole line).
@@ -27,16 +30,35 @@ const READ_MAX_BYTES: usize = 20_000;
 /// How many times an append re-reads the note and tries again after a
 /// concurrent change.
 const APPEND_RETRIES: usize = 3;
+/// The most partial results a search that matched nothing returns.
+const PARTIAL_MAX: usize = 3;
+
+/// The order of a listing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ListSort {
+    /// By path (the default).
+    #[default]
+    Path,
+    /// Most recently modified first; a folder counts as modified when the
+    /// newest note below it was.
+    Modified,
+}
 
 /// One entry of a listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ListEntry {
-    /// A folder, with the number of notes anywhere below it; its path ends in `/`.
-    Folder { path: String, notes: usize },
+    /// A folder, with the number of notes anywhere below it and when the
+    /// newest of them was modified (RFC 3339); its path ends in `/`.
+    Folder {
+        path: String,
+        notes: usize,
+        modified: String,
+    },
     Note {
         path: String,
-        mtime: i64,
+        /// When the note was last modified (RFC 3339).
+        mtime: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
     },
@@ -61,15 +83,28 @@ pub struct ListPage {
 pub struct SearchHit {
     pub path: String,
     pub version: String,
-    pub mtime: i64,
+    /// When the note was last modified (RFC 3339).
+    pub mtime: String,
     pub snippets: Vec<Snippet>,
+    /// The note lacks one term of the query (`missing_term`); only given
+    /// when no note has them all.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_term: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchResults {
+    /// Notes with every term; when there are none, up to 3 notes lacking
+    /// exactly one term, flagged `partial`.
     pub results: Vec<SearchHit>,
-    /// Notes that matched, including those past the limit.
+    /// Notes that matched every term, including those past the limit.
     pub total: usize,
+    /// When nothing matched: the terms that occur in no note at all (in the
+    /// folder searched).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unmatched_terms: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -151,6 +186,54 @@ fn check_version(version: &str) -> Result<()> {
     }
 }
 
+/// Refuses a write to the guide, to a read-only vault, or while the remote
+/// settings forbid writing (see [`crate::remote_write_block`]); those are
+/// read again when the last check is older than
+/// [`VaultOptions::settings_recheck`](crate::VaultOptions::settings_recheck).
+async fn guard_writable<B: SyncBackend + 'static>(vault: &Vault<B>, path: &str) -> Result<()> {
+    if is_guide_path(path) {
+        return Err(VaultError::ProtectedNote);
+    }
+    let shared = &vault.shared;
+    if let Some(reason) = &shared.read_only {
+        return Err(VaultError::ReadOnly {
+            reason: reason.clone(),
+        });
+    }
+    let fresh = shared
+        .settings_check
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < shared.options.settings_recheck)
+        .map(|(_, reason)| reason.clone());
+    let reason = match fresh {
+        Some(reason) => reason,
+        None => {
+            let settings = shared
+                .client
+                .backend()
+                .get_remote_settings()
+                .await
+                .map_err(|e| backend_error::<B>(&e))?;
+            let reason = remote_write_block(&settings, &shared.salt, shared.encrypted);
+            if let Some(reason) = &reason {
+                tracing::warn!(reason, "writes to the vault are refused");
+            }
+            *shared
+                .settings_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((std::time::Instant::now(), reason.clone()));
+            reason
+        }
+    };
+    match reason {
+        Some(reason) => Err(VaultError::ReadOnly { reason }),
+        None => Ok(()),
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -164,26 +247,49 @@ enum WriteFailure {
     Other(VaultError),
 }
 
-/// A note's state in the database, fetched after a conditional write failed.
+/// A note's state in the database, fetched after a write failed.
 enum Current {
+    /// No document, or a soft-deleted one.
     Missing,
-    SoftDeleted,
-    Live { version: String },
+    Live {
+        version: String,
+        /// Full content hash.
+        hash: String,
+    },
+}
+
+/// Where a note is stored: its document ID and its path as stored. An
+/// existing note keeps both, whatever spelling the caller used.
+struct Target {
+    id: String,
+    path: String,
 }
 
 impl<B: SyncBackend + 'static> Vault<B> {
+    /// Waits for the first load. Once CouchDB has refused the credentials
+    /// the mirror serves nothing more: every operation fails with
+    /// [`VaultError::CredentialsRejected`].
     async fn loaded(&self) -> Result<()> {
+        if self.shared.health().state == crate::VaultState::CredentialsRejected {
+            return Err(VaultError::CredentialsRejected);
+        }
         self.wait_ready(self.ready_timeout).await
     }
 
     /// The content of `AGENTS.md` at the vault root, if there is one.
     pub async fn guide(&self) -> Result<Option<String>> {
         self.loaded().await?;
-        Ok(self
-            .shared
-            .read()
+        let mirror = self.shared.read();
+        Ok(mirror
             .notes
             .get(GUIDE_PATH)
+            .or_else(|| {
+                mirror
+                    .notes
+                    .iter()
+                    .find(|(path, _)| is_guide_path(path))
+                    .map(|(_, note)| note)
+            })
             .map(|n| n.content.clone()))
     }
 
@@ -198,12 +304,30 @@ impl<B: SyncBackend + 'static> Vault<B> {
         limit: Option<usize>,
         after: Option<&str>,
     ) -> Result<ListPage> {
+        self.list_sorted(folder, recursive, limit, after, ListSort::Path)
+            .await
+    }
+
+    /// [`Vault::list`] in the order `sort`. With [`ListSort::Modified`],
+    /// `after` is the path of the last entry of the previous page.
+    pub async fn list_sorted(
+        &self,
+        folder: Option<&str>,
+        recursive: bool,
+        limit: Option<usize>,
+        after: Option<&str>,
+        sort: ListSort,
+    ) -> Result<ListPage> {
         let prefix = folder_prefix(folder)?;
+        let after = after.map(nfc);
+        let after = after.as_deref();
         let limit = check_limit(limit, LIST_DEFAULT, LIST_MAX)?;
-        let after = after.unwrap_or("");
+        let by_path = sort == ListSort::Path;
+        let path_after = if by_path { after.unwrap_or("") } else { "" };
         self.loaded().await?;
         let mirror = self.shared.read();
-        let mut entries: BTreeMap<String, ListEntry> = BTreeMap::new();
+        // Each entry with its modification time in milliseconds.
+        let mut entries: BTreeMap<String, (i64, ListEntry)> = BTreeMap::new();
         let below = mirror
             .notes
             .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
@@ -213,31 +337,63 @@ impl<B: SyncBackend + 'static> Vault<B> {
             match rest.split_once('/') {
                 Some((dir, _)) if !recursive => {
                     let folder = format!("{prefix}{dir}/");
-                    if folder.as_str() > after {
-                        match entries.entry(folder.clone()).or_insert(ListEntry::Folder {
-                            path: folder,
-                            notes: 0,
-                        }) {
-                            ListEntry::Folder { notes, .. } => *notes += 1,
-                            ListEntry::Note { .. } => {}
+                    if folder.as_str() > path_after {
+                        let (modified, entry) = entries.entry(folder.clone()).or_insert((
+                            i64::MIN,
+                            ListEntry::Folder {
+                                path: folder,
+                                notes: 0,
+                                modified: String::new(),
+                            },
+                        ));
+                        *modified = (*modified).max(note.mtime);
+                        if let ListEntry::Folder { notes, .. } = entry {
+                            *notes += 1;
                         }
                     }
                 }
-                _ if path.as_str() > after => {
+                _ if path.as_str() > path_after => {
                     entries.insert(
                         path.clone(),
-                        ListEntry::Note {
-                            path: path.clone(),
-                            mtime: note.mtime,
-                            description: note.description.clone(),
-                        },
+                        (
+                            note.mtime,
+                            ListEntry::Note {
+                                path: path.clone(),
+                                mtime: rfc3339_ms(note.mtime),
+                                description: note.description.clone(),
+                            },
+                        ),
                     );
                 }
                 _ => {}
             }
         }
+        drop(mirror);
+        let mut entries: Vec<(i64, ListEntry)> = entries.into_values().collect();
+        for (ms, entry) in &mut entries {
+            if let ListEntry::Folder { modified, .. } = entry {
+                *modified = rfc3339_ms(*ms);
+            }
+        }
+        if !by_path {
+            entries.sort_by(|(a_ms, a), (b_ms, b)| {
+                b_ms.cmp(a_ms).then_with(|| a.path().cmp(b.path()))
+            });
+            if let Some(after) = after {
+                match entries.iter().position(|(_, e)| e.path() == after) {
+                    Some(at) => {
+                        entries.drain(..=at);
+                    }
+                    None => {
+                        return Err(VaultError::InvalidArgument(
+                            "after must be the path of an entry from the previous page; that entry is gone, so list again from the start".into(),
+                        ))
+                    }
+                }
+            }
+        }
         let has_more = entries.len() > limit;
-        let entries: Vec<ListEntry> = entries.into_values().take(limit).collect();
+        let entries: Vec<ListEntry> = entries.into_iter().take(limit).map(|(_, e)| e).collect();
         let next_after = has_more
             .then(|| entries.last().map(|e| e.path().to_string()))
             .flatten();
@@ -259,45 +415,34 @@ impl<B: SyncBackend + 'static> Vault<B> {
     ) -> Result<SearchResults> {
         let prefix = folder_prefix(folder)?;
         let limit = check_limit(limit, SEARCH_DEFAULT, SEARCH_MAX)?;
-        let terms = parse_query(query);
+        let terms = parse_query(&nfc(query));
         if terms.is_empty() {
             return Err(VaultError::InvalidArgument(
                 "query must contain at least one word".into(),
             ));
         }
+        if terms.len() > SEARCH_MAX_TERMS {
+            return Err(VaultError::InvalidArgument(format!(
+                "a query may have at most {SEARCH_MAX_TERMS} terms"
+            )));
+        }
         self.loaded().await?;
-        let mirror = self.shared.read();
-        let mut found: Vec<(bool, usize, i64, SearchHit)> = mirror
+        // The scan runs on the blocking pool over a snapshot of the notes, so
+        // it holds neither the mirror lock nor an async worker.
+        let notes: Vec<(String, Arc<Note>)> = self
+            .shared
+            .read()
             .notes
-            .iter()
-            .filter(|(path, _)| path.starts_with(&prefix))
-            .filter_map(|(path, note)| {
-                let scored = score(path, &note.content, &terms)?;
-                Some((
-                    scored.title_hits > 0,
-                    scored.hits,
-                    note.mtime,
-                    SearchHit {
-                        path: path.clone(),
-                        version: note.version().to_string(),
-                        mtime: note.mtime,
-                        snippets: scored.snippets,
-                    },
-                ))
-            })
+            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            .map(|(path, note)| (path.clone(), note.clone()))
             .collect();
-        drop(mirror);
-        found.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(b.1.cmp(&a.1))
-                .then(b.2.cmp(&a.2))
-                .then(a.3.path.cmp(&b.3.path))
-        });
-        let total = found.len();
-        Ok(SearchResults {
-            results: found.into_iter().take(limit).map(|f| f.3).collect(),
-            total,
-        })
+        tokio::task::spawn_blocking(move || search_notes(&notes, &terms, limit))
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "search did not finish");
+                VaultError::Unavailable
+            })
     }
 
     /// Lines of a note from `offset` (1-based, default 1), at most `limit`
@@ -309,7 +454,7 @@ impl<B: SyncBackend + 'static> Vault<B> {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<ReadResult> {
-        note_path(path)?;
+        let path = &note_path(path)?;
         if offset == Some(0) {
             return Err(VaultError::InvalidArgument(
                 "offset is a 1-based line number".into(),
@@ -353,7 +498,7 @@ impl<B: SyncBackend + 'static> Vault<B> {
 
     /// A note's headings and front matter keys.
     pub async fn outline(&self, path: &str) -> Result<Outline> {
-        note_path(path)?;
+        let path = &note_path(path)?;
         self.loaded().await?;
         let mirror = self.shared.read();
         let note = mirror.notes.get(path).ok_or(VaultError::NotFound)?;
@@ -382,10 +527,11 @@ impl<B: SyncBackend + 'static> Vault<B> {
         expected_version: &str,
         edits: &[Edit],
     ) -> Result<EditResult> {
-        note_path(path)?;
+        let path = &note_path(path)?;
+        guard_writable(self, path).await?;
         check_version(expected_version)?;
         self.loaded().await?;
-        let (content, hash) = {
+        let (content, hash, target) = {
             let mirror = self.shared.read();
             let note = mirror.notes.get(path).ok_or(VaultError::NotFound)?;
             if !note.hash.starts_with(expected_version) {
@@ -393,11 +539,15 @@ impl<B: SyncBackend + 'static> Vault<B> {
                     current_version: note.version().to_string(),
                 });
             }
-            (note.content.clone(), note.hash.clone())
+            let target = Target {
+                id: note.id.clone(),
+                path: note.path.clone(),
+            };
+            (note.content.clone(), note.hash.clone(), target)
         };
         let (edited, replacements, ranges) = edit::apply_edits(&content, edits)?;
         match self
-            .put(path, &edited, WriteCondition::ContentHash(&hash))
+            .put(&target, &edited, WriteCondition::ContentHash(&hash))
             .await
         {
             Ok(()) => Ok(EditResult {
@@ -407,18 +557,21 @@ impl<B: SyncBackend + 'static> Vault<B> {
                 changes: edit::change_contexts(&edited, &ranges),
             }),
             Err(WriteFailure::Other(error)) => Err(error),
-            Err(WriteFailure::Precondition) => Err(match self.current(path).await? {
-                Current::Live { version } => VaultError::VersionMismatch {
+            Err(WriteFailure::Precondition) => Err(match self.current(&target).await? {
+                Current::Live { version, .. } => VaultError::VersionMismatch {
                     current_version: version,
                 },
-                Current::Missing | Current::SoftDeleted => VaultError::NotFound,
+                Current::Missing => VaultError::NotFound,
             }),
         }
     }
 
-    /// Creates a note that does not exist yet.
+    /// Creates a note that does not exist yet. A note deleted in Obsidian
+    /// leaves a soft-deleted document behind; creating at its path writes
+    /// over it, as Obsidian does.
     pub async fn create(&self, path: &str, content: &str) -> Result<WriteResult> {
-        note_path(path)?;
+        let path = &note_path(path)?;
+        guard_writable(self, path).await?;
         if content.len() > MAX_NOTE_BYTES {
             return Err(VaultError::TooLarge);
         }
@@ -426,21 +579,32 @@ impl<B: SyncBackend + 'static> Vault<B> {
         if self.shared.read().notes.contains_key(path) {
             return Err(VaultError::AlreadyExists);
         }
-        match self.put(path, content, WriteCondition::MustNotExist).await {
-            Ok(()) => Ok(WriteResult {
-                path: path.to_string(),
-                version: version_of(content),
-            }),
-            Err(WriteFailure::Other(error)) => Err(error),
-            Err(WriteFailure::Precondition) => Err(match self.current(path).await? {
-                Current::SoftDeleted => VaultError::SoftDeleted,
-                Current::Live { .. } => VaultError::AlreadyExists,
-                Current::Missing => {
-                    tracing::warn!("create was refused for a note the database does not have");
-                    VaultError::Unavailable
+        let target = Target {
+            id: self.shared.client.doc_id(path),
+            path: path.clone(),
+        };
+        // A second attempt covers a soft-deleted document changing between
+        // the read of its revision and the write.
+        for _ in 0..2 {
+            match self
+                .put(&target, content, WriteCondition::MissingOrDeleted)
+                .await
+            {
+                Ok(()) => {
+                    return Ok(WriteResult {
+                        path: path.to_string(),
+                        version: version_of(content),
+                    })
                 }
-            }),
+                Err(WriteFailure::Other(error)) => return Err(error),
+                Err(WriteFailure::Precondition) => match self.current(&target).await? {
+                    Current::Live { .. } => return Err(VaultError::AlreadyExists),
+                    Current::Missing => continue,
+                },
+            }
         }
+        tracing::warn!("create kept conflicting with a deleted note's document");
+        Err(VaultError::Unavailable)
     }
 
     /// Adds `content` at the end of the note, or at the end of the section
@@ -452,17 +616,25 @@ impl<B: SyncBackend + 'static> Vault<B> {
         content: &str,
         under_heading: Option<&str>,
     ) -> Result<AppendResult> {
-        note_path(path)?;
+        let path = &note_path(path)?;
+        guard_writable(self, path).await?;
         self.loaded().await?;
         for _ in 0..=APPEND_RETRIES {
-            let (current, hash) = {
+            let (current, hash, target) = {
                 let mirror = self.shared.read();
                 let note = mirror.notes.get(path).ok_or(VaultError::NotFound)?;
-                (note.content.clone(), note.hash.clone())
+                let target = Target {
+                    id: note.id.clone(),
+                    path: note.path.clone(),
+                };
+                (note.content.clone(), note.hash.clone(), target)
             };
             let (text, first_line) = edit::append(&current, content, under_heading)?;
+            // A write is only retried after the database refused it for a
+            // concurrent change, never after an unconfirmed one, so the
+            // addition cannot land twice.
             match self
-                .put(path, &text, WriteCondition::ContentHash(&hash))
+                .put(&target, &text, WriteCondition::ContentHash(&hash))
                 .await
             {
                 Ok(()) => {
@@ -473,9 +645,9 @@ impl<B: SyncBackend + 'static> Vault<B> {
                     })
                 }
                 Err(WriteFailure::Other(error)) => return Err(error),
-                Err(WriteFailure::Precondition) => match self.current(path).await? {
+                Err(WriteFailure::Precondition) => match self.current(&target).await? {
                     Current::Live { .. } => continue,
-                    Current::Missing | Current::SoftDeleted => return Err(VaultError::NotFound),
+                    Current::Missing => return Err(VaultError::NotFound),
                 },
             }
         }
@@ -488,57 +660,79 @@ impl<B: SyncBackend + 'static> Vault<B> {
         })
     }
 
-    /// Writes `content` under `condition` and, on success, puts it in the
-    /// mirror without waiting for the changes feed.
+    /// Writes `content` to `target` under `condition` and, on success, puts
+    /// it in the mirror without waiting for the changes feed.
+    ///
+    /// A write that failed for any reason other than its condition may
+    /// still have reached the database (a lost response, a timeout). The
+    /// note is then fetched again: holding exactly `content`, the write
+    /// counts as done; otherwise it fails with
+    /// [`VaultError::WriteUnconfirmed`], since it may yet land.
     async fn put(
         &self,
-        path: &str,
+        target: &Target,
         content: &str,
         condition: WriteCondition<'_>,
     ) -> std::result::Result<(), WriteFailure> {
         let client = &self.shared.client;
+        let sent_at = self.shared.read().epoch();
         match client
-            .put_note_conditional_rev(path, content, condition)
+            .put_note_at(&target.id, &target.path, content, condition)
             .await
         {
             Ok(rev) => {
-                self.shared.write().upsert(
-                    path.into(),
-                    client.doc_id(path),
+                self.shared.write().record_write(
+                    target.path.clone(),
+                    target.id.clone(),
                     rev,
                     content.into(),
                     now_ms(),
+                    sent_at,
                 );
                 Ok(())
             }
             Err(LiveSyncError::PreconditionFailed(_)) => Err(WriteFailure::Precondition),
+            // Nothing was written: the note document is stored only after
+            // all its chunks.
+            Err(LiveSyncError::ChunkCollision(chunk)) => {
+                tracing::warn!(chunk_id = %chunk, "a chunk ID is taken by other content; the write was refused");
+                Err(WriteFailure::Other(VaultError::Unavailable))
+            }
             Err(LiveSyncError::Backend(inner))
                 if inner.downcast_ref::<B::Error>().is_some_and(B::is_conflict) =>
             {
                 Err(WriteFailure::Precondition)
             }
-            Err(error) => Err(WriteFailure::Other(client_error::<B>(&error))),
+            Err(error) => {
+                let error = client_error::<B>(&error);
+                if error == VaultError::CredentialsRejected {
+                    return Err(WriteFailure::Other(error));
+                }
+                match self.current(target).await {
+                    Ok(Current::Live { hash, .. }) if hash == content_hash(content) => Ok(()),
+                    Err(VaultError::CredentialsRejected) => {
+                        Err(WriteFailure::Other(VaultError::CredentialsRejected))
+                    }
+                    _ => Err(WriteFailure::Other(VaultError::WriteUnconfirmed)),
+                }
+            }
         }
     }
 
     /// Fetches the note's document as the database has it now and brings
     /// the mirror in line with it.
-    async fn current(&self, path: &str) -> Result<Current> {
+    async fn current(&self, target: &Target) -> Result<Current> {
         let client = &self.shared.client;
-        let id = client.doc_id(path);
+        let id = &target.id;
         let fetched_at = self.shared.read().epoch();
-        let doc = match client.backend().get_document(&id).await {
+        let doc = match client.backend().get_document(id).await {
             Ok(doc) => doc,
             Err(error) if B::is_not_found(&error) => {
-                self.shared.write().remove_fetched(&id, fetched_at);
+                self.shared.write().remove_fetched(id, None, fetched_at);
                 return Ok(Current::Missing);
             }
             Err(error) => return Err(backend_error::<B>(&error)),
         };
-        if doc.get("deleted").and_then(|v| v.as_bool()) == Some(true) {
-            self.shared.write().remove_fetched(&id, fetched_at);
-            return Ok(Current::SoftDeleted);
-        }
         let decoded = client
             .decode_note_documents(std::slice::from_ref(&doc), &is_note_path)
             .await
@@ -548,15 +742,98 @@ impl<B: SyncBackend + 'static> Vault<B> {
                 let state = match &note.content {
                     Some(content) if !note.deleted => Current::Live {
                         version: version_of(content),
+                        hash: content_hash(content),
                     },
-                    _ => Current::SoftDeleted,
+                    _ => Current::Missing,
                 };
                 self.shared.write().apply(note, fetched_at);
                 Ok(state)
             }
-            Some(Ok(None)) => Ok(Current::Missing),
+            Some(Ok(None)) | None => Ok(Current::Missing),
             Some(Err(error)) => Err(client_error::<B>(&error)),
-            None => Ok(Current::Missing),
         }
+    }
+}
+
+/// Scores `notes` against `terms` (see [`Vault::search`]).
+fn search_notes(notes: &[(String, Arc<Note>)], terms: &[String], limit: usize) -> SearchResults {
+    let terms = terms.to_vec();
+    let mut found: Vec<(bool, usize, i64, SearchHit)> = notes
+        .iter()
+        .filter_map(|(path, note)| {
+            let scored = score(path, &note.content, &terms)?;
+            Some((
+                scored.title_hits > 0,
+                scored.hits,
+                note.mtime,
+                SearchHit {
+                    path: path.clone(),
+                    version: note.version().to_string(),
+                    mtime: rfc3339_ms(note.mtime),
+                    snippets: scored.snippets,
+                    partial: false,
+                    missing_term: None,
+                },
+            ))
+        })
+        .collect();
+    let mut unmatched_terms = Vec::new();
+    if found.is_empty() {
+        // Which terms occur anywhere, and which notes lack just one.
+        let mut seen = vec![false; terms.len()];
+        for (path, note) in notes {
+            let present = terms_present(path, &note.content, &terms);
+            for (seen, here) in seen.iter_mut().zip(&present) {
+                *seen |= here;
+            }
+            let missing: Vec<usize> = (0..terms.len()).filter(|&i| !present[i]).collect();
+            if terms.len() > 1 && missing.len() == 1 {
+                let rest: Vec<String> = terms
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != missing[0])
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                if let Some(scored) = score(path, &note.content, &rest) {
+                    found.push((
+                        scored.title_hits > 0,
+                        scored.hits,
+                        note.mtime,
+                        SearchHit {
+                            path: path.clone(),
+                            version: note.version().to_string(),
+                            mtime: rfc3339_ms(note.mtime),
+                            snippets: scored.snippets,
+                            partial: true,
+                            missing_term: Some(terms[missing[0]].clone()),
+                        },
+                    ));
+                }
+            }
+        }
+        unmatched_terms = terms
+            .iter()
+            .zip(&seen)
+            .filter(|(_, seen)| !**seen)
+            .map(|(t, _)| t.clone())
+            .collect();
+    }
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+            .then(a.3.path.cmp(&b.3.path))
+    });
+    let partial = found.first().is_some_and(|f| f.3.partial);
+    let total = if partial { 0 } else { found.len() };
+    let take = if partial {
+        PARTIAL_MAX.min(limit)
+    } else {
+        limit
+    };
+    SearchResults {
+        results: found.into_iter().take(take).map(|f| f.3).collect(),
+        total,
+        unmatched_terms,
     }
 }

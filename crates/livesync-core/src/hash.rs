@@ -50,14 +50,23 @@ impl HashAlgorithm {
     }
 }
 
+/// The part of the passphrase LiveSync mixes into chunk IDs: the first
+/// `~~((length / 4) * 3)` characters, counted in UTF-16 code units as
+/// JavaScript strings are (livesync-commonlib `HashManagerCore.ts`
+/// `applyOptions`: `passphrase.substring(0, usingLetters)`). A cut through
+/// a surrogate pair leaves half of it, which becomes U+FFFD when encoded.
+pub fn passphrase_prefix(passphrase: &str) -> String {
+    let units: Vec<u16> = passphrase.encode_utf16().collect();
+    let using = units.len() * 3 / 4;
+    String::from_utf16_lossy(&units[..using])
+}
+
 /// Derive hashed passphrase for chunk ID computation.
 ///
 /// Uses xxhash64 for the string hash and xxhash32 for the 32-bit hash.
 /// Returns (hashed_passphrase, hashed_passphrase_32).
 pub fn derive_hashed_passphrase(passphrase: &str) -> (String, u32) {
-    // Use 75% of passphrase (floor((len / 4) * 3))
-    let using_letters = (passphrase.len() / 4) * 3;
-    let passphrase_for_hash = format!("{}{}", SALT_OF_ID, &passphrase[..using_letters]);
+    let passphrase_for_hash = format!("{}{}", SALT_OF_ID, passphrase_prefix(passphrase));
 
     // Use xxhash64 for the string representation
     let hash64 = xxh64::xxh64(passphrase_for_hash.as_bytes(), 0);
@@ -196,6 +205,26 @@ impl HashManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passphrase_prefix_counts_utf16_units_like_javascript() {
+        // Expected values from `p.substring(0, ~~((p.length / 4) * 3))` in JS.
+        for (passphrase, prefix) in [
+            ("ééé", "éé"),
+            ("abä", "ab"),
+            ("pässwörd", "pässwö"),
+            ("日本語のパス", "日本語の"),
+            ("a😀bcdefg", "a😀bcd"),
+            ("correct horse", "correct h"),
+            ("abcdefg", "abcde"),
+            ("😀😀", "😀\u{fffd}"),
+            ("", ""),
+        ] {
+            assert_eq!(passphrase_prefix(passphrase), prefix, "{passphrase}");
+        }
+        // Never panics on a multi-byte character.
+        let _ = derive_hashed_passphrase("ééé");
+    }
 
     #[test]
     fn test_to_base36() {

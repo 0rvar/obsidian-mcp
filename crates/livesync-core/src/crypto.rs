@@ -23,8 +23,32 @@ pub struct LiveSyncCrypto {
 }
 
 impl LiveSyncCrypto {
-    /// Create a new crypto handler with passphrase and PBKDF2 salt
+    /// Create a new crypto handler with passphrase and PBKDF2 salt.
+    ///
+    /// The PBKDF2 derivation (310,000 rounds) is cached in the process for
+    /// a few passphrase and salt pairs, so later clients for the same vault
+    /// reuse the key.
     pub fn new(passphrase: &str, pbkdf2_salt: &[u8]) -> Result<Self> {
+        use sha2::Digest;
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static KEYS: OnceLock<Mutex<HashMap<[u8; 32], [u8; 32]>>> = OnceLock::new();
+
+        let mut cache_key = Sha256::new();
+        cache_key.update((passphrase.len() as u64).to_le_bytes());
+        cache_key.update(passphrase.as_bytes());
+        cache_key.update(pbkdf2_salt);
+        let cache_key: [u8; 32] = cache_key.finalize().into();
+        let keys = KEYS.get_or_init(Default::default);
+        if let Some(master_key) = keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
+            return Ok(Self {
+                master_key: *master_key,
+            });
+        }
         let mut master_key = [0u8; 32];
         pbkdf2_hmac::<Sha256>(
             passphrase.as_bytes(),
@@ -32,7 +56,12 @@ impl LiveSyncCrypto {
             PBKDF2_ITERATIONS,
             &mut master_key,
         );
-
+        let mut keys = keys.lock().unwrap_or_else(|e| e.into_inner());
+        // Bounded, so repeated attempts with wrong passphrases cannot grow it.
+        if keys.len() >= 16 {
+            keys.clear();
+        }
+        keys.insert(cache_key, master_key);
         Ok(Self { master_key })
     }
 

@@ -128,11 +128,13 @@ async fn changes_pass_the_sequence_back_verbatim_and_mark_deletions() {
         vec![
             livesync_core::Change {
                 id: "f:note".into(),
-                deleted: false
+                deleted: false,
+                rev: Some("2-a".into()),
             },
             livesync_core::Change {
                 id: "f:gone".into(),
-                deleted: true
+                deleted: true,
+                rev: Some("3-b".into()),
             },
         ]
     );
@@ -214,4 +216,56 @@ async fn a_write_returns_the_new_revision() {
         None
     );
     handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_times_out() {
+    use std::time::{Duration, Instant};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hold = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_secs(3));
+        drop(stream);
+    });
+    let backend = CouchDbBackend::with_timeouts(
+        &url,
+        "vault",
+        "user",
+        "secret",
+        Duration::from_secs(1),
+        Duration::from_millis(300),
+    )
+    .unwrap();
+    let started = Instant::now();
+    assert!(backend.get_document("x").await.is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    hold.join().unwrap();
+}
+
+#[tokio::test]
+async fn bulk_fetches_take_winners_and_fail_on_row_errors() {
+    let rows = serde_json::json!({"total_rows": 3, "offset": 0, "rows": [
+        {"id": "f:live", "key": "f:live", "value": {"rev": "3-b"}, "doc": {"_id": "f:live", "_rev": "3-b", "type": "plain"}},
+        {"id": "f:gone", "key": "f:gone", "value": {"rev": "2-c", "deleted": true}, "doc": null},
+        {"key": "f:never", "error": "not_found"}
+    ]});
+    let (url, handle) = server(vec![
+        ("200 OK", rows.to_string()),
+        (
+            "200 OK",
+            r#"{"rows":[{"key":"f:x","error":"internal_fabric_error"}]}"#.into(),
+        ),
+    ]);
+    let backend = CouchDbBackend::new(&url, "vault", "user", "password")
+        .await
+        .unwrap();
+    let ids: Vec<String> = ["f:live", "f:gone", "f:never"].map(String::from).to_vec();
+    let docs = backend.bulk_get_documents(&ids).await.unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs["f:live"]["_rev"], "3-b");
+    assert!(backend.bulk_get_documents(&["f:x".into()]).await.is_err());
+    let requests = handle.join().unwrap();
+    assert!(requests[0].starts_with("POST /vault/_all_docs?include_docs=true"));
+    assert!(requests[0].contains(r#"{"keys":["f:live","f:gone","f:never"]}"#));
 }

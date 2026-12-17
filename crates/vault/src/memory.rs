@@ -29,7 +29,7 @@ pub enum MemoryError {
 struct State {
     docs: HashMap<String, Value>,
     /// Latest change sequence per document, and whether it was a deletion.
-    changes: HashMap<String, (u64, bool)>,
+    changes: HashMap<String, (u64, bool, Option<String>)>,
     seq: u64,
     revs: u64,
     settings: Option<RemoteSettings>,
@@ -39,6 +39,13 @@ struct State {
     writes: usize,
     id_listings: usize,
     bodies_listed: usize,
+    /// Note-document writes still to be stored and then answered with
+    /// `Unavailable`, as when a response is lost.
+    lose_responses: usize,
+    /// The next bulk fetch reads the documents, then waits for
+    /// [`MemoryBackend::release_bulk_get`] before answering.
+    hold_bulk_get: bool,
+    bulk_get_held: bool,
 }
 
 /// A shared in-memory database; clones see the same documents.
@@ -46,6 +53,7 @@ struct State {
 pub struct MemoryBackend {
     state: Arc<Mutex<State>>,
     notify: Arc<Notify>,
+    release: Arc<Notify>,
 }
 
 impl MemoryBackend {
@@ -53,10 +61,12 @@ impl MemoryBackend {
         let backend = Self {
             state: Default::default(),
             notify: Default::default(),
+            release: Default::default(),
         };
         backend.state().settings = Some(RemoteSettings {
             pbkdf2salt: SALT.into(),
             protocol_version: Some(2),
+            locked: false,
             tweak_values: TweakValues {
                 encrypt: Some(encrypt),
                 use_path_obfuscation: Some(encrypt),
@@ -108,6 +118,42 @@ impl MemoryBackend {
     }
 
     /// Successful document writes so far.
+    /// Changes everything the backend reports as remote settings.
+    pub fn edit_settings(&self, change: impl FnOnce(&mut RemoteSettings)) {
+        if let Some(settings) = self.state().settings.as_mut() {
+            change(settings);
+        }
+    }
+
+    /// Changes the vault settings the backend reports.
+    pub fn edit_tweaks(&self, change: impl FnOnce(&mut TweakValues)) {
+        if let Some(settings) = self.state().settings.as_mut() {
+            change(&mut settings.tweak_values);
+        }
+    }
+
+    /// Stores the next `n` note-document writes but answers each with
+    /// `Unavailable`, as if the response were lost.
+    pub fn lose_write_responses(&self, n: usize) {
+        self.state().lose_responses = n;
+    }
+
+    /// Makes the next bulk fetch read its documents and then wait, until
+    /// [`Self::release_bulk_get`], before answering with what it read.
+    pub fn hold_next_bulk_get(&self) {
+        self.state().hold_bulk_get = true;
+    }
+
+    /// Whether a bulk fetch is waiting (see [`Self::hold_next_bulk_get`]).
+    pub fn bulk_get_held(&self) -> bool {
+        self.state().bulk_get_held
+    }
+
+    pub fn release_bulk_get(&self) {
+        self.state().bulk_get_held = false;
+        self.release.notify_waiters();
+    }
+
     pub fn writes(&self) -> usize {
         self.state().writes
     }
@@ -149,7 +195,12 @@ impl MemoryBackend {
         state.seq += 1;
         let seq = state.seq;
         let deleted = !state.docs.contains_key(id);
-        state.changes.insert(id.into(), (seq, deleted));
+        let rev = state
+            .docs
+            .get(id)
+            .and_then(|d| d["_rev"].as_str())
+            .map(str::to_owned);
+        state.changes.insert(id.into(), (seq, deleted, rev));
         drop(state);
         self.notify.notify_waiters();
     }
@@ -170,7 +221,9 @@ impl MemoryBackend {
         doc["_id"] = id.into();
         doc["_rev"] = rev.clone().into();
         let seq = state.seq;
-        state.changes.insert(id.into(), (seq, false));
+        state
+            .changes
+            .insert(id.into(), (seq, false, Some(rev.clone())));
         state.docs.insert(id.into(), doc);
         state.writes += 1;
         rev
@@ -187,11 +240,11 @@ impl MemoryBackend {
     }
 
     fn page(state: &State, since: u64, limit: Option<usize>) -> ChangesPage {
-        let mut rows: Vec<(u64, &String, bool)> = state
+        let mut rows: Vec<(u64, &String, bool, &Option<String>)> = state
             .changes
             .iter()
-            .filter(|(_, (seq, _))| *seq > since)
-            .map(|(id, (seq, deleted))| (*seq, id, *deleted))
+            .filter(|(_, (seq, _, _))| *seq > since)
+            .map(|(id, (seq, deleted, rev))| (*seq, id, *deleted, rev))
             .collect();
         rows.sort();
         if let Some(limit) = limit {
@@ -201,9 +254,10 @@ impl MemoryBackend {
         ChangesPage {
             results: rows
                 .into_iter()
-                .map(|(_, id, deleted)| Change {
+                .map(|(_, id, deleted, rev)| Change {
                     id: id.clone(),
                     deleted,
+                    rev: rev.clone(),
                 })
                 .collect(),
             last_seq: last_seq.to_string(),
@@ -258,12 +312,24 @@ impl SyncBackend for MemoryBackend {
         &self,
         ids: &[String],
     ) -> Result<HashMap<String, Value>, MemoryError> {
-        let state = self.state();
-        Self::check(&state)?;
-        Ok(ids
-            .iter()
-            .filter_map(|id| state.docs.get(id).map(|doc| (id.clone(), doc.clone())))
-            .collect())
+        let (found, released) = {
+            let mut state = self.state();
+            Self::check(&state)?;
+            let found: HashMap<String, Value> = ids
+                .iter()
+                .filter_map(|id| state.docs.get(id).map(|doc| (id.clone(), doc.clone())))
+                .collect();
+            let released = state.hold_bulk_get.then(|| {
+                state.hold_bulk_get = false;
+                state.bulk_get_held = true;
+                self.release.notified()
+            });
+            (found, released)
+        };
+        if let Some(released) = released {
+            released.await;
+        }
+        Ok(found)
     }
 
     async fn put_document(
@@ -287,9 +353,17 @@ impl SyncBackend for MemoryBackend {
         if current != rev {
             return Err(MemoryError::Conflict);
         }
+        let leaf = doc["type"] == "leaf";
         let written = Self::store(&mut state, id, doc);
+        let lost = !leaf && state.lose_responses > 0;
+        if lost {
+            state.lose_responses -= 1;
+        }
         drop(state);
         self.notify.notify_waiters();
+        if lost {
+            return Err(MemoryError::Unavailable);
+        }
         Ok(Some(written))
     }
 
@@ -330,8 +404,17 @@ impl SyncBackend for MemoryBackend {
             return Ok(None);
         };
         state.seq += 1;
+        state.revs += 1;
         let seq = state.seq;
-        state.changes.insert(id.into(), (seq, true));
+        let generation = doc["_rev"]
+            .as_str()
+            .and_then(|r| r.split_once('-'))
+            .and_then(|(n, _)| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        let tombstone = format!("{}-{:08}", generation + 1, state.revs);
+        state
+            .changes
+            .insert(id.into(), (seq, true, Some(tombstone)));
         drop(state);
         self.notify.notify_waiters();
         Ok(doc["_rev"].as_str().map(str::to_owned))

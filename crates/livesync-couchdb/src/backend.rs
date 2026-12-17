@@ -16,6 +16,12 @@ const SYNC_PARAMS_DOC_ID: &str = "_local/obsidian_livesync_sync_parameters";
 const MILESTONE_DOC_ID: &str = "_local/obsydian_livesync_milestone";
 /// How much longer than its longpoll timeout a changes request may take.
 const CHANGES_MARGIN: Duration = Duration::from_secs(30);
+/// Time allowed to open a connection to CouchDB.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time allowed for any request other than a changes longpoll, from start
+/// to the end of the response body. A changes request sets its own, longer
+/// limit (its longpoll plus [`CHANGES_MARGIN`]), which replaces this one.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// CouchDB backend for LiveSync storage.
 pub struct CouchDbBackend {
@@ -33,8 +39,32 @@ impl CouchDbBackend {
         username: &str,
         password: &str,
     ) -> Result<Self, CouchDbError> {
+        Self::with_timeouts(
+            url,
+            database,
+            username,
+            password,
+            CONNECT_TIMEOUT,
+            REQUEST_TIMEOUT,
+        )
+    }
+
+    /// [`Self::new`] with other limits than [`CONNECT_TIMEOUT`] and
+    /// [`REQUEST_TIMEOUT`].
+    pub fn with_timeouts(
+        url: &str,
+        database: &str,
+        username: &str,
+        password: &str,
+        connect: Duration,
+        request: Duration,
+    ) -> Result<Self, CouchDbError> {
         let auth = BASE64.encode(format!("{}:{}", username, password));
-        let client = Client::new();
+        let client = Client::builder()
+            .connect_timeout(connect)
+            .timeout(request)
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()?;
         let base_url = url.trim_end_matches('/').to_string();
 
         let instance = Self {
@@ -165,6 +195,7 @@ impl SyncBackend for CouchDbBackend {
             pbkdf2salt: sync_params.pbkdf2salt,
             protocol_version: sync_params.protocol_version,
             tweak_values,
+            locked: milestone.locked,
         })
     }
 
@@ -241,13 +272,12 @@ impl SyncBackend for CouchDbBackend {
             return Ok(HashMap::new());
         }
 
-        let url = format!("{}/_bulk_get", self.db_url());
-
-        let docs: Vec<_> = doc_ids
-            .iter()
-            .map(|id| serde_json::json!({ "id": id }))
-            .collect();
-        let body = serde_json::json!({ "docs": docs });
+        // `_all_docs` with keys answers with each document's winning
+        // revision. `_bulk_get` without revisions would return every leaf,
+        // including the tombstones LiveSync leaves when it resolves a
+        // conflict.
+        let url = format!("{}/_all_docs?include_docs=true", self.db_url());
+        let body = serde_json::json!({ "keys": doc_ids });
 
         let response = self
             .client
@@ -264,20 +294,24 @@ impl SyncBackend for CouchDbBackend {
             return Err(CouchDbError::Http { status, body });
         }
 
-        let bulk_response: serde_json::Value = response.json().await?;
+        let all_docs: serde_json::Value = response.json().await?;
         let mut result = HashMap::new();
-
-        if let Some(results) = bulk_response["results"].as_array() {
-            for item in results {
-                if let Some(docs) = item["docs"].as_array() {
-                    for doc_wrapper in docs {
-                        if let Some(ok) = doc_wrapper.get("ok") {
-                            if let Some(id) = ok["_id"].as_str() {
-                                result.insert(id.to_string(), ok.clone());
-                            }
-                        }
-                    }
+        for row in all_docs["rows"].as_array().into_iter().flatten() {
+            match row.get("error").and_then(|e| e.as_str()) {
+                Some("not_found") => continue,
+                Some(error) => {
+                    return Err(CouchDbError::Http {
+                        status: 500,
+                        body: format!("_all_docs row error: {error}"),
+                    })
                 }
+                None => {}
+            }
+            let (Some(id), Some(doc)) = (row["id"].as_str(), row.get("doc")) else {
+                continue;
+            };
+            if doc.is_object() {
+                result.insert(id.to_string(), doc.clone());
             }
         }
 
@@ -469,6 +503,7 @@ impl SyncBackend for CouchDbBackend {
                 .results
                 .into_iter()
                 .map(|row| Change {
+                    rev: row.changes.into_iter().next().map(|c| c.rev),
                     id: row.id,
                     deleted: row.deleted,
                 })

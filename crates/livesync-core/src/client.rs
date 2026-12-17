@@ -7,7 +7,7 @@ use tracing::{debug, trace, warn};
 use crate::backend::SyncBackend;
 use crate::chunking::split_content;
 use crate::crypto::LiveSyncCrypto;
-use crate::eden::{EdenChunk, EdenManager, EdenStorage};
+use crate::eden::EdenStorage;
 use crate::error::{LiveSyncError, Result};
 use crate::frontmatter::{get_description, has_complete_frontmatter};
 use crate::hash::HashManager;
@@ -26,7 +26,10 @@ const OBFUSCATED_DOC_ID_PREFIX: &str = "f:";
 #[derive(Clone, Copy, Debug)]
 pub enum WriteCondition<'a> {
     Any,
+    /// No document exists, not even a soft-deleted one.
     MustNotExist,
+    /// No live note exists; a soft-deleted one is written over (undeleted).
+    MissingOrDeleted,
     ContentHash(&'a str),
 }
 
@@ -45,7 +48,6 @@ pub struct LiveSyncClient<B: SyncBackend> {
     passphrase: Option<String>,
     hash_manager: HashManager,
     settings: LiveSyncSettings,
-    eden_manager: EdenManager,
 }
 
 impl<B: SyncBackend> LiveSyncClient<B> {
@@ -115,7 +117,6 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         };
 
         let hash_manager = HashManager::new(settings.hash_algorithm, passphrase);
-        let eden_manager = EdenManager::new(settings.eden.clone());
 
         Ok(Self {
             backend,
@@ -123,7 +124,6 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             passphrase: passphrase.map(String::from),
             hash_manager,
             settings,
-            eden_manager,
         })
     }
 
@@ -151,7 +151,6 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         };
 
         let hash_manager = HashManager::new(settings.hash_algorithm, passphrase);
-        let eden_manager = EdenManager::new(settings.eden.clone());
 
         Ok(Self {
             backend,
@@ -159,7 +158,6 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             passphrase: passphrase.map(String::from),
             hash_manager,
             settings,
-            eden_manager,
         })
     }
 
@@ -196,6 +194,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             mtime: i64,
             children: Vec<String>,
             decode: bool,
+            legacy_shape: bool,
         }
         let mut pending = Vec::with_capacity(docs.len());
         let mut wanted: Vec<String> = Vec::new();
@@ -208,6 +207,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 pending.push(Ok(None));
                 continue;
             }
+            let legacy_shape = is_legacy_shape(doc);
             let parsed = serde_json::from_value::<LiveSyncNote>(doc.clone())
                 .map_err(LiveSyncError::from)
                 .and_then(|note| {
@@ -218,6 +218,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                         (note.path.clone(), note.mtime, note.children.clone())
                     };
                     Ok(Pending {
+                        legacy_shape,
                         decode: !note.deleted && want(&path),
                         note,
                         path,
@@ -227,11 +228,11 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 });
             if let Ok(p) = &parsed {
                 if p.decode {
-                    let eden = EdenStorage::from_json(&p.note.eden);
+                    let eden = self.eden_texts(&p.note).unwrap_or_default();
                     wanted.extend(
                         p.children
                             .iter()
-                            .filter(|id| eden.get_chunk(id).is_none())
+                            .filter(|id| !eden.contains_key(*id))
                             .cloned(),
                     );
                 }
@@ -254,6 +255,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 if !p.decode {
                     return Ok(Some(NoteDocument {
                         rev: p.note.rev,
+                        legacy_shape: p.legacy_shape,
                         id: p.note.id,
                         path: p.path,
                         mtime: p.mtime,
@@ -265,24 +267,27 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                     if p.note.data.is_empty() {
                         String::new()
                     } else {
-                        self.decode_content(&p.note.data)?
+                        self.decode_piece(&p.note.data, &p.note.doc_type)?
                     }
                 } else {
-                    let eden = EdenStorage::from_json(&p.note.eden);
+                    let eden = self.eden_texts(&p.note)?;
                     let mut combined = String::new();
                     for id in &p.children {
-                        let data = match eden.get_chunk(id) {
-                            Some(chunk) => &chunk.data,
-                            None => chunks
-                                .get(id)
-                                .ok_or_else(|| LiveSyncError::MissingChunk(id.clone()))?,
-                        };
-                        combined.push_str(&self.decode_content(data)?);
+                        match eden.get(id) {
+                            Some(text) => combined.push_str(text),
+                            None => {
+                                let data = chunks
+                                    .get(id)
+                                    .ok_or_else(|| LiveSyncError::MissingChunk(id.clone()))?;
+                                combined.push_str(&self.decode_piece(data, &p.note.doc_type)?);
+                            }
+                        }
                     }
                     combined
                 };
                 Ok(Some(NoteDocument {
                     rev: p.note.rev,
+                    legacy_shape: p.legacy_shape,
                     id: p.note.id,
                     path: p.path,
                     mtime: p.mtime,
@@ -396,7 +401,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             let description = if note.data.is_empty() {
                 None
             } else {
-                match self.decode_content(&note.data) {
+                match self.decode_piece(&note.data, &note.doc_type) {
                     Ok(content) => get_description(&content),
                     Err(_) => {
                         decrypt_errors += 1;
@@ -409,7 +414,6 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 let computed_id = self.compute_doc_id(&display_path);
                 if note.id != computed_id {
                     tracing::warn!(
-                        path = %display_path,
                         stored_id = %note.id,
                         expected_id = %computed_id,
                         "Document ID mismatch - possible orphan or old format"
@@ -452,7 +456,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                     }
                 };
 
-                match self.decode_content(&data) {
+                match self.decode_piece(&data, &note.doc_type) {
                     Ok(chunk_content) => content.push_str(&chunk_content),
                     Err(_) => {
                         had_error = true;
@@ -474,7 +478,6 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             }
 
             trace!(
-                path = %display_path,
                 content_len = content.len(),
                 "Extracting description from chunked note"
             );
@@ -483,7 +486,6 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 let computed_id = self.compute_doc_id(&display_path);
                 if note.id != computed_id {
                     tracing::warn!(
-                        path = %display_path,
                         stored_id = %note.id,
                         expected_id = %computed_id,
                         "Document ID mismatch - possible orphan or old format"
@@ -560,211 +562,22 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         condition: WriteCondition<'_>,
     ) -> Result<Option<String>> {
         let doc_id = self.compute_doc_id(path);
+        self.write_note(&doc_id, path, content, condition, &self.settings.chunking)
+            .await
+    }
 
-        let now = chrono::Utc::now().timestamp_millis();
-        let content_size = content.len() as i64;
-        let encrypted = self.crypto.is_some();
-
-        // Get existing document for revision and Eden state
-        let (existing_rev, existing_eden) = match self.backend.get_document(&doc_id).await {
-            Ok(doc) => {
-                if matches!(condition, WriteCondition::MustNotExist) {
-                    return Err(LiveSyncError::PreconditionFailed(
-                        "Note already exists".into(),
-                    ));
-                }
-                let rev = doc.get("_rev").and_then(|v| v.as_str()).map(String::from);
-                if matches!(condition, WriteCondition::ContentHash(_))
-                    && rev.as_deref().unwrap_or("").is_empty()
-                {
-                    return Err(LiveSyncError::PreconditionFailed(
-                        "Existing note has no revision".into(),
-                    ));
-                }
-                if let WriteCondition::ContentHash(expected) = condition {
-                    let note: LiveSyncNote = serde_json::from_value(doc.clone())?;
-                    if note.deleted {
-                        return Err(LiveSyncError::PreconditionFailed("Note was deleted".into()));
-                    }
-                    let current = self.get_note_content(&note).await?;
-                    if content_hash(&current) != expected {
-                        return Err(LiveSyncError::PreconditionFailed(
-                            "Note changed; read it again before writing".into(),
-                        ));
-                    }
-                }
-                let eden = doc
-                    .get("eden")
-                    .map(|v| EdenStorage::from_json(v))
-                    .unwrap_or_default();
-
-                // Debug: log the existing document's stored size vs our new size
-                if let Ok(existing_note) = serde_json::from_value::<LiveSyncNote>(doc.clone()) {
-                    let existing_size = if existing_note.is_path_obfuscated() {
-                        self.decrypt_path_meta(&existing_note.path)
-                            .map(|meta| meta.size)
-                            .unwrap_or(existing_note.size)
-                    } else {
-                        existing_note.size
-                    };
-                    if existing_size != 0 && existing_size != content_size {
-                        debug!(
-                            path = %path,
-                            doc_id = %doc_id,
-                            existing_size,
-                            new_content_size = content_size,
-                            diff = content_size - existing_size,
-                            "put_note: size changed (content was modified)"
-                        );
-                    }
-                }
-
-                (rev, eden)
-            }
-            Err(error) if B::is_not_found(&error) => {
-                if matches!(condition, WriteCondition::ContentHash(_)) {
-                    return Err(LiveSyncError::PreconditionFailed(
-                        "Note does not exist".into(),
-                    ));
-                }
-                (None, EdenStorage::new())
-            }
-            Err(error) => return Err(LiveSyncError::Backend(Box::new(error))),
-        };
-
-        // Split content using configured chunking algorithm
-        let chunks = split_content(content, &self.settings.chunking);
-
-        // Verify chunking preserves total size (sanity check for debugging)
-        let total_chunk_size: usize = chunks.iter().map(|c| c.len()).sum();
-        if total_chunk_size != content.len() {
-            warn!(
-                path = %path,
-                content_len = content.len(),
-                total_chunk_size,
-                num_chunks = chunks.len(),
-                "Chunking size mismatch! This will cause Obsidian corruption errors"
-            );
-        }
-
-        // Check if content needs chunking (more than one chunk)
-        // For encrypted documents, ALWAYS use chunking even for single chunks.
-        // Reason: Obsidian's transform only decrypts data in "leaf" type documents (chunks),
-        // not in "newnote" type documents. If we store encrypted inline data in a "newnote",
-        // Obsidian will see the encrypted string size vs the decrypted metadata size and
-        // report corruption. By always using a chunk, the data lives in a "leaf" document
-        // which gets properly decrypted.
-        let needs_chunking = chunks.len() > 1 || encrypted;
-
-        if needs_chunking {
-            let mut chunk_ids = Vec::with_capacity(chunks.len());
-            let mut eden_storage = existing_eden;
-
-            for chunk_content in chunks {
-                let chunk_id = self.hash_manager.compute_chunk_id(&chunk_content);
-
-                // Check if this chunk should go to Eden or be stored immediately
-                if self.eden_manager.is_enabled() && !eden_storage.contains(&chunk_id) {
-                    // Check if chunk already exists in storage
-                    let chunk_exists = self
-                        .backend
-                        .get_document_rev(&chunk_id)
-                        .await
-                        .map_err(|e| LiveSyncError::Backend(Box::new(e)))?
-                        .is_some();
-
-                    if !chunk_exists {
-                        // New chunk - add to Eden for incubation
-                        let encoded_data = self.encode_content(&chunk_content)?;
-                        let eden_chunk = EdenChunk::new(encoded_data, now);
-                        self.eden_manager.add_chunk(
-                            &mut eden_storage,
-                            chunk_id.clone(),
-                            eden_chunk,
-                            now,
-                        );
-                    }
-                }
-
-                // Graduate old chunks from Eden
-                let graduating = self.eden_manager.find_graduating_chunks(&eden_storage, now);
-                for grad_id in &graduating {
-                    if let Some(eden_chunk) = eden_storage.get_chunk(grad_id) {
-                        // Store graduated chunk to backend
-                        self.store_chunk_with_data(grad_id, &eden_chunk.data)
-                            .await?;
-                    }
-                    self.eden_manager.graduate_chunk(&mut eden_storage, grad_id);
-                }
-
-                // Ensure chunk is available (either in Eden or stored)
-                if eden_storage.get_chunk(&chunk_id).is_none() {
-                    self.store_chunk(&chunk_content).await?;
-                }
-
-                chunk_ids.push(chunk_id);
-            }
-
-            // Create the parent document
-            let (stored_path, mtime, ctime, size, children) = if encrypted {
-                let obfuscated = self.obfuscate_path(path, now, now, content_size, &chunk_ids)?;
-                (obfuscated, 0i64, 0i64, 0i64, Vec::<String>::new())
-            } else {
-                (path.to_string(), now, now, content_size, chunk_ids)
-            };
-
-            let mut note = serde_json::json!({
-                "_id": doc_id,
-                "path": stored_path,
-                "data": "",
-                "mtime": mtime,
-                "ctime": ctime,
-                "size": size,
-                "type": "newnote",
-                "children": children,
-                "e_": encrypted,
-                "eden": eden_storage.to_json(),
-            });
-            if let Some(rev) = &existing_rev {
-                note["_rev"] = serde_json::json!(rev);
-            }
-
-            self.backend
-                .put_document_rev(&doc_id, existing_rev.as_deref(), note)
-                .await
-                .map_err(|e| LiveSyncError::Backend(Box::new(e)))
-        } else {
-            // Single chunk - encode content inline
-            let data = self.encode_content(content)?;
-
-            // Create document with obfuscated path if encrypted
-            let (stored_path, mtime, ctime, size) = if encrypted {
-                let obfuscated = self.obfuscate_path(path, now, now, content_size, &[])?;
-                (obfuscated, 0i64, 0i64, 0i64)
-            } else {
-                (path.to_string(), now, now, content_size)
-            };
-
-            let mut note = serde_json::json!({
-                "_id": doc_id,
-                "path": stored_path,
-                "data": data,
-                "mtime": mtime,
-                "ctime": ctime,
-                "size": size,
-                "type": "newnote",
-                "children": [],
-                "e_": encrypted,
-            });
-            if let Some(rev) = &existing_rev {
-                note["_rev"] = serde_json::json!(rev);
-            }
-
-            self.backend
-                .put_document_rev(&doc_id, existing_rev.as_deref(), note)
-                .await
-                .map_err(|e| LiveSyncError::Backend(Box::new(e)))
-        }
+    /// [`Self::put_note_conditional_rev`] for a note whose document ID is
+    /// already known (as read from the database), rather than derived from
+    /// `path`.
+    pub async fn put_note_at(
+        &self,
+        doc_id: &str,
+        path: &str,
+        content: &str,
+        condition: WriteCondition<'_>,
+    ) -> Result<Option<String>> {
+        self.write_note(doc_id, path, content, condition, &self.settings.chunking)
+            .await
     }
 
     /// Create or update a note with a custom chunk size (for testing).
@@ -791,177 +604,205 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         config: &crate::chunking::ChunkingConfig,
     ) -> Result<()> {
         let doc_id = self.compute_doc_id(path);
+        self.write_note(&doc_id, path, content, WriteCondition::Any, config)
+            .await
+            .map(drop)
+    }
+
+    /// Writes a markdown note the way Self-hosted LiveSync's own writer does
+    /// (livesync-commonlib `putDBEntryInternal`, then its E2EE transform):
+    ///
+    /// - every chunk is stored first as a `leaf` document holding a raw slice
+    ///   of the text (encrypted, with `e_: true` and an `h:+` ID, under E2EE);
+    /// - then the note document: `type: "plain"`, `children`, `path`,
+    ///   `ctime`, `mtime`, `size` (UTF-8 bytes) and `eden: {}`, with no
+    ///   `data`, `e_`, `datatype` or `deleted` key. Under E2EE `path` holds
+    ///   the encrypted metadata (`path`, `mtime`, `ctime`, `size`,
+    ///   `children`) and the outer `mtime`, `ctime`, `size` are 0 and
+    ///   `children` is empty.
+    ///
+    /// Writing over a soft-deleted document (allowed by
+    /// [`WriteCondition::MissingOrDeleted`] and [`WriteCondition::Any`])
+    /// undeletes it, as LiveSync does when a file is created at that path.
+    async fn write_note(
+        &self,
+        doc_id: &str,
+        path: &str,
+        content: &str,
+        condition: WriteCondition<'_>,
+        chunking: &crate::chunking::ChunkingConfig,
+    ) -> Result<Option<String>> {
         let now = chrono::Utc::now().timestamp_millis();
-        let content_size = content.len() as i64;
+        let size = content.len() as i64;
         let encrypted = self.crypto.is_some();
 
-        // Get existing document for revision and Eden state
-        let (existing_rev, existing_eden) = match self.backend.get_document(&doc_id).await {
+        let (existing_rev, ctime) = match self.backend.get_document(doc_id).await {
             Ok(doc) => {
-                let rev = doc.get("_rev").and_then(|v| v.as_str()).map(String::from);
-                let eden = doc
-                    .get("eden")
-                    .map(|v| EdenStorage::from_json(v))
-                    .unwrap_or_default();
-                (rev, eden)
+                let note: LiveSyncNote = serde_json::from_value(doc)?;
+                let deleted = note.deleted;
+                match condition {
+                    WriteCondition::MustNotExist => {
+                        return Err(LiveSyncError::PreconditionFailed(
+                            "Note already exists".into(),
+                        ));
+                    }
+                    WriteCondition::MissingOrDeleted if !deleted => {
+                        return Err(LiveSyncError::PreconditionFailed(
+                            "Note already exists".into(),
+                        ));
+                    }
+                    WriteCondition::ContentHash(expected) => {
+                        if note.rev.as_deref().unwrap_or("").is_empty() {
+                            return Err(LiveSyncError::PreconditionFailed(
+                                "Existing note has no revision".into(),
+                            ));
+                        }
+                        if deleted {
+                            return Err(LiveSyncError::PreconditionFailed(
+                                "Note was deleted".into(),
+                            ));
+                        }
+                        let current = self.get_note_content(&note).await?;
+                        if content_hash(&current) != expected {
+                            return Err(LiveSyncError::PreconditionFailed(
+                                "Note changed; read it again before writing".into(),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                // A rewrite keeps the note's creation time; a note written
+                // over a deleted one is new.
+                let ctime = if deleted {
+                    now
+                } else if note.is_path_obfuscated() {
+                    self.decrypt_path_meta(&note.path)
+                        .map(|meta| meta.ctime)
+                        .unwrap_or(0)
+                } else {
+                    note.ctime
+                };
+                (note.rev, if ctime > 0 { ctime } else { now })
             }
-            Err(error) if B::is_not_found(&error) => (None, EdenStorage::new()),
+            Err(error) if B::is_not_found(&error) => {
+                if matches!(condition, WriteCondition::ContentHash(_)) {
+                    return Err(LiveSyncError::PreconditionFailed(
+                        "Note does not exist".into(),
+                    ));
+                }
+                (None, now)
+            }
             Err(error) => return Err(LiveSyncError::Backend(Box::new(error))),
         };
 
-        // Split content using provided chunking config
-        let chunks = split_content(content, config);
-        // For encrypted documents, always use chunking (see put_note for explanation)
-        let needs_chunking = chunks.len() > 1 || encrypted;
-
-        if needs_chunking {
-            let mut chunk_ids = Vec::with_capacity(chunks.len());
-            let mut eden_storage = existing_eden;
-
-            for chunk_content in chunks {
-                let chunk_id = self.hash_manager.compute_chunk_id(&chunk_content);
-
-                if self.eden_manager.is_enabled() && !eden_storage.contains(&chunk_id) {
-                    let chunk_exists = self
-                        .backend
-                        .get_document_rev(&chunk_id)
-                        .await
-                        .map_err(|e| LiveSyncError::Backend(Box::new(e)))?
-                        .is_some();
-
-                    if !chunk_exists {
-                        let encoded_data = self.encode_content(&chunk_content)?;
-                        let eden_chunk = EdenChunk::new(encoded_data, now);
-                        self.eden_manager.add_chunk(
-                            &mut eden_storage,
-                            chunk_id.clone(),
-                            eden_chunk,
-                            now,
-                        );
-                    }
-                }
-
-                let graduating = self.eden_manager.find_graduating_chunks(&eden_storage, now);
-                for grad_id in &graduating {
-                    if let Some(eden_chunk) = eden_storage.get_chunk(grad_id) {
-                        self.store_chunk_with_data(grad_id, &eden_chunk.data)
-                            .await?;
-                    }
-                    self.eden_manager.graduate_chunk(&mut eden_storage, grad_id);
-                }
-
-                if eden_storage.get_chunk(&chunk_id).is_none() {
-                    self.store_chunk(&chunk_content).await?;
-                }
-
-                chunk_ids.push(chunk_id);
+        // Chunks go first, so a reader never sees a note whose chunks are
+        // missing because of this write.
+        let mut children = Vec::new();
+        for piece in split_content(content, chunking) {
+            if piece.is_empty() {
+                continue;
             }
-
-            let (stored_path, mtime, ctime, size, children) = if encrypted {
-                let obfuscated = self.obfuscate_path(path, now, now, content_size, &chunk_ids)?;
-                (obfuscated, 0i64, 0i64, 0i64, Vec::<String>::new())
-            } else {
-                (path.to_string(), now, now, content_size, chunk_ids)
-            };
-
-            let mut note = serde_json::json!({
-                "_id": doc_id,
-                "path": stored_path,
-                "data": "",
-                "mtime": mtime,
-                "ctime": ctime,
-                "size": size,
-                "type": "newnote",
-                "children": children,
-                "e_": encrypted,
-                "eden": eden_storage.to_json(),
-            });
-            if let Some(rev) = &existing_rev {
-                note["_rev"] = serde_json::json!(rev);
-            }
-
-            self.backend
-                .put_document(&doc_id, existing_rev.as_deref(), note)
-                .await
-                .map_err(|e| LiveSyncError::Backend(Box::new(e)))?;
-        } else {
-            let data = self.encode_content(content)?;
-
-            let (stored_path, mtime, ctime, size) = if encrypted {
-                let obfuscated = self.obfuscate_path(path, now, now, content_size, &[])?;
-                (obfuscated, 0i64, 0i64, 0i64)
-            } else {
-                (path.to_string(), now, now, content_size)
-            };
-
-            let mut note = serde_json::json!({
-                "_id": doc_id,
-                "path": stored_path,
-                "data": data,
-                "mtime": mtime,
-                "ctime": ctime,
-                "size": size,
-                "type": "newnote",
-                "children": [],
-                "e_": encrypted,
-            });
-            if let Some(rev) = &existing_rev {
-                note["_rev"] = serde_json::json!(rev);
-            }
-
-            self.backend
-                .put_document(&doc_id, existing_rev.as_deref(), note)
-                .await
-                .map_err(|e| LiveSyncError::Backend(Box::new(e)))?;
+            children.push(self.store_chunk(&piece).await?);
         }
 
-        Ok(())
+        let mut note = if encrypted {
+            serde_json::json!({
+                "_id": doc_id,
+                "path": self.obfuscate_path(path, now, ctime, size, &children)?,
+                "ctime": 0,
+                "mtime": 0,
+                "size": 0,
+                "children": [],
+                "type": "plain",
+                "eden": {},
+            })
+        } else {
+            serde_json::json!({
+                "_id": doc_id,
+                "path": path,
+                "ctime": ctime,
+                "mtime": now,
+                "size": size,
+                "children": children,
+                "type": "plain",
+                "eden": {},
+            })
+        };
+        if let Some(rev) = &existing_rev {
+            note["_rev"] = serde_json::json!(rev);
+        }
+        self.backend
+            .put_document_rev(doc_id, existing_rev.as_deref(), note)
+            .await
+            .map_err(|e| LiveSyncError::Backend(Box::new(e)))
     }
 
-    /// Encode content (encrypt if E2EE enabled, otherwise base64).
+    /// Encode a chunk of text for storage: encrypted under E2EE, else as is
+    /// (LiveSync stores `plain` chunks as raw text).
     fn encode_content(&self, content: &str) -> Result<String> {
         if let Some(crypto) = &self.crypto {
             crypto.encrypt(content)
         } else {
-            Ok(BASE64.encode(content.as_bytes()))
+            Ok(content.to_string())
         }
     }
 
     /// Store a chunk and return its ID.
     async fn store_chunk(&self, content: &str) -> Result<String> {
         let chunk_id = self.hash_manager.compute_chunk_id(content);
-        let data = self.encode_content(content)?;
-        self.store_chunk_with_data(&chunk_id, &data).await?;
+        self.store_chunk_with_data(&chunk_id, content).await?;
         Ok(chunk_id)
     }
 
     /// Store a chunk with pre-encoded data.
-    async fn store_chunk_with_data(&self, chunk_id: &str, data: &str) -> Result<()> {
-        // Check if chunk already exists
-        let existing_rev = self
-            .backend
-            .get_document_rev(chunk_id)
-            .await
-            .map_err(|e| LiveSyncError::Backend(Box::new(e)))?;
-
-        if existing_rev.is_some() {
-            // Chunk already exists, no need to store again
+    /// Stores the chunk `chunk_id` holding `text`, unless it exists. Chunk
+    /// IDs are content hashes, so an existing chunk (stored earlier, or
+    /// concurrently, which CouchDB answers with a conflict) normally holds
+    /// the same text; as LiveSync's `ChunkManager` does, it is read and
+    /// compared, and a different text fails the write with
+    /// [`LiveSyncError::ChunkCollision`] rather than letting the note point
+    /// at someone else's text.
+    async fn store_chunk_with_data(&self, chunk_id: &str, text: &str) -> Result<()> {
+        if self.chunk_holds(chunk_id, text).await? {
             return Ok(());
         }
-
-        let chunk_doc = serde_json::json!({
+        let mut chunk_doc = serde_json::json!({
             "_id": chunk_id,
             "type": "leaf",
-            "data": data,
-            "e_": self.crypto.is_some(),
+            "data": self.encode_content(text)?,
         });
+        if self.crypto.is_some() {
+            chunk_doc["e_"] = true.into();
+        }
+        match self.backend.put_document(chunk_id, None, chunk_doc).await {
+            Ok(()) => Ok(()),
+            Err(error) if B::is_conflict(&error) => {
+                if self.chunk_holds(chunk_id, text).await? {
+                    Ok(())
+                } else {
+                    Err(LiveSyncError::Backend(Box::new(error)))
+                }
+            }
+            Err(error) => Err(LiveSyncError::Backend(Box::new(error))),
+        }
+    }
 
-        self.backend
-            .put_document(chunk_id, None, chunk_doc)
-            .await
-            .map_err(|e| LiveSyncError::Backend(Box::new(e)))?;
-
-        Ok(())
+    /// Whether chunk `chunk_id` exists holding `text`. `Ok(false)` when it
+    /// does not exist; an error when it holds anything else.
+    async fn chunk_holds(&self, chunk_id: &str, text: &str) -> Result<bool> {
+        let existing = match self.backend.get_document(chunk_id).await {
+            Ok(doc) => doc,
+            Err(error) if B::is_not_found(&error) => return Ok(false),
+            Err(error) => return Err(LiveSyncError::Backend(Box::new(error))),
+        };
+        if existing.get("_deleted").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(false);
+        }
+        let stored = existing.get("data").and_then(|d| d.as_str()).unwrap_or("");
+        match self.decode_piece(stored, "plain") {
+            Ok(stored) if stored == text => Ok(true),
+            _ => Err(LiveSyncError::ChunkCollision(chunk_id.to_string())),
+        }
     }
 
     /// Create an obfuscated path containing encrypted metadata.
@@ -979,7 +820,6 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             .ok_or_else(|| LiveSyncError::Encryption("No passphrase configured".to_string()))?;
 
         trace!(
-            path = %path,
             mtime,
             ctime,
             size,
@@ -1048,6 +888,53 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         }
     }
 
+    /// The decoded text of each chunk a note carries in its `eden` field.
+    /// LiveSync no longer writes Eden but still reads it. Under E2EE it
+    /// stores the whole map as one encrypted JSON value under
+    /// `h:++encrypted-hkdf`, whose entries then hold unencrypted chunk data
+    /// (raw text for `plain`, base64 for `newnote`); otherwise each entry
+    /// is stored like a chunk document's `data`.
+    fn eden_texts(&self, note: &LiveSyncNote) -> Result<HashMap<String, String>> {
+        const ENCRYPTED_EDEN: &str = "h:++encrypted-hkdf";
+        let eden = EdenStorage::from_json(&note.eden);
+        let mut texts = HashMap::new();
+        for (id, chunk) in eden.iter() {
+            if id == ENCRYPTED_EDEN {
+                let Some(crypto) = &self.crypto else {
+                    continue;
+                };
+                let inner: HashMap<String, crate::eden::EdenChunk> =
+                    serde_json::from_str(&crypto.decrypt(&chunk.data)?)?;
+                for (inner_id, inner_chunk) in inner {
+                    let text = if note.doc_type == "plain" {
+                        inner_chunk.data
+                    } else {
+                        String::from_utf8(BASE64.decode(&inner_chunk.data).map_err(|e| {
+                            LiveSyncError::Decryption(format!("eden chunk is not base64: {e}"))
+                        })?)
+                        .map_err(|e| LiveSyncError::Decryption(e.to_string()))?
+                    };
+                    texts.insert(inner_id, text);
+                }
+            } else if id != "h:++encrypted" {
+                texts.insert(id.clone(), self.decode_piece(&chunk.data, &note.doc_type)?);
+            }
+        }
+        Ok(texts)
+    }
+
+    /// Decode one stored piece of a note: decrypted under E2EE; otherwise raw
+    /// text for a `plain` note and base64 for anything else (`newnote`
+    /// and inline `data`), as LiveSync reads them. Under E2EE the decrypted
+    /// text is taken as is whatever the type, because this crate's earlier
+    /// writer stored markdown as `newnote` with raw-text chunks.
+    fn decode_piece(&self, data: &str, doc_type: &str) -> Result<String> {
+        if self.crypto.is_none() && doc_type == "plain" {
+            return Ok(data.to_string());
+        }
+        self.decode_content(data)
+    }
+
     /// Decode content - decrypts if crypto is configured, otherwise base64 decodes.
     fn decode_content(&self, data: &str) -> Result<String> {
         if let Some(crypto) = &self.crypto {
@@ -1079,7 +966,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             if note.data.is_empty() {
                 return Ok(String::new());
             }
-            self.decode_content(&note.data)?
+            self.decode_piece(&note.data, &note.doc_type)?
         } else {
             // Chunked document - check Eden storage first, then fetch from backend
             let eden_storage = EdenStorage::from_json(&note.eden);
@@ -1089,19 +976,15 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 "Fetching chunks"
             );
 
+            let eden = self.eden_texts(note)?;
             let mut combined = String::new();
             for chunk_id in &children {
-                // Check Eden storage first
-                let chunk_data = if let Some(eden_chunk) = eden_storage.get_chunk(chunk_id) {
-                    eden_chunk.data.clone()
-                } else {
-                    // Fetch from backend
-                    let chunk = self.get_chunk(chunk_id).await?;
-                    chunk.data
-                };
-
-                let decoded_chunk = self.decode_content(&chunk_data)?;
-                combined.push_str(&decoded_chunk);
+                if let Some(text) = eden.get(chunk_id) {
+                    combined.push_str(text);
+                    continue;
+                }
+                let chunk = self.get_chunk(chunk_id).await?;
+                combined.push_str(&self.decode_piece(&chunk.data, &note.doc_type)?);
             }
             combined
         };
@@ -1149,6 +1032,25 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         }
         Ok(result)
     }
+}
+
+/// Whether a note document has a shape LiveSync's own writer never
+/// produces for a markdown file: a `data` or `e_` key on the note document
+/// (current LiveSync refuses such a document under E2EE), type `newnote`
+/// (binary, whose chunks LiveSync reads as base64), or plaintext Eden
+/// entries. This crate's earlier writer produced all of them.
+fn is_legacy_shape(doc: &serde_json::Value) -> bool {
+    let eden_plaintext = doc
+        .get("eden")
+        .and_then(|e| e.as_object())
+        .is_some_and(|e| {
+            e.keys()
+                .any(|k| k != "h:++encrypted-hkdf" && k != "h:++encrypted")
+        });
+    doc.get("data").is_some()
+        || doc.get("e_").is_some()
+        || doc.get("type").and_then(|t| t.as_str()) == Some("newnote")
+        || eden_plaintext
 }
 
 /// Convert file path to LiveSync document ID (base64 encoded).

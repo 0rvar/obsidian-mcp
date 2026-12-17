@@ -65,7 +65,11 @@ impl SyncBackend for Backend {
         }
         doc["_rev"] = "1-written".into();
         s.docs.insert(id.into(), doc);
-        s.writes += 1;
+        // Only note documents count; chunks may be stored ahead of a write
+        // that then fails its condition.
+        if s.docs[id]["type"] != "leaf" {
+            s.writes += 1;
+        }
         Ok(())
     }
     async fn get_document_rev(&self, id: &str) -> Result<Option<String>, Error> {
@@ -262,6 +266,7 @@ fn remote_encryption_settings_must_match_local_credentials() {
     let mut remote = RemoteSettings {
         pbkdf2salt: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
         protocol_version: None,
+        locked: false,
         tweak_values: TweakValues {
             encrypt: Some(false),
             use_path_obfuscation: Some(false),
@@ -290,6 +295,7 @@ fn missing_encryption_metadata_is_distinct_from_explicit_plaintext() {
     let mut remote = RemoteSettings {
         pbkdf2salt: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
         protocol_version: None,
+        locked: false,
         tweak_values: serde_json::from_value(serde_json::json!({})).unwrap(),
     };
     assert_eq!(remote.tweak_values.encrypt, None);

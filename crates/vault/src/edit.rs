@@ -31,13 +31,21 @@ const MAX_CONTEXTS: usize = 10;
 const MAX_CONTEXT_BYTES: usize = 1000;
 /// Lines of context shown before and after each changed region.
 const CONTEXT_LINES: usize = 1;
+/// The most edits one call may make.
+pub const MAX_EDITS: usize = 100;
+/// The most replacements one call may make, over all its edits.
+pub const MAX_REPLACEMENTS: usize = 10_000;
 
-/// Start offsets of `needle` in `haystack`, overlapping occurrences included:
-/// "aa" occurs twice in "aaa", which makes it no unique anchor.
-fn overlapping_matches(haystack: &str, needle: &str) -> Vec<usize> {
+/// Start offsets of `needle` in `haystack`, overlapping occurrences included
+/// ("aa" occurs twice in "aaa", which makes it no unique anchor), at most
+/// `limit` of them.
+fn overlapping_matches(haystack: &str, needle: &str, limit: usize) -> Vec<usize> {
     let mut found = Vec::new();
     let mut from = 0;
-    while let Some(at) = haystack[from..].find(needle) {
+    while found.len() < limit {
+        let Some(at) = haystack[from..].find(needle) else {
+            break;
+        };
         let at = from + at;
         found.push(at);
         from = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
@@ -77,17 +85,43 @@ fn map_range(reps: &[Replacement], (start, end): (usize, usize)) -> (usize, usiz
     (new_start, shift(end, true).max(new_start))
 }
 
+/// `ranges` sorted, with overlapping and touching ones joined.
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
 /// The edited text, the number of replacements and the changed byte ranges
 /// in the edited text.
 pub type Applied = (String, usize, Vec<(usize, usize)>);
 
-/// Applies `edits` in order, each to the result of the one before.
+/// Applies `edits` in order, each to the result of the one before. The
+/// result may not exceed [`MAX_NOTE_BYTES`], or the original size when
+/// that is larger, so a note already over the limit can still shrink.
 pub fn apply_edits(content: &str, edits: &[Edit]) -> Result<Applied> {
+    let cap = MAX_NOTE_BYTES.max(content.len());
     if edits.is_empty() {
         return Err(VaultError::InvalidArgument(
             "edits must contain at least one edit".into(),
         ));
     }
+    if edits.len() > MAX_EDITS {
+        return Err(VaultError::InvalidArgument(format!(
+            "one call may make at most {MAX_EDITS} edits; split the change into several calls"
+        )));
+    }
+    let too_many = || {
+        VaultError::InvalidArgument(format!(
+            "one call may replace at most {MAX_REPLACEMENTS} places; make the change in smaller steps"
+        ))
+    };
     let mut text = content.to_string();
     let mut total = 0;
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -103,7 +137,7 @@ pub fn apply_edits(content: &str, edits: &[Edit]) -> Result<Applied> {
                 "the edit at index {index} has identical old_string and new_string"
             )));
         }
-        let found = overlapping_matches(&text, old);
+        let found = overlapping_matches(&text, old, MAX_REPLACEMENTS + 1);
         if found.is_empty() {
             return Err(VaultError::NoMatch { edit_index: index });
         }
@@ -122,12 +156,18 @@ pub fn apply_edits(content: &str, edits: &[Edit]) -> Result<Applied> {
         let positions: Vec<usize> = if found.len() == 1 {
             found
         } else {
-            text.match_indices(old).map(|(at, _)| at).collect()
+            text.match_indices(old)
+                .map(|(at, _)| at)
+                .take(MAX_REPLACEMENTS + 1)
+                .collect()
         };
+        if total + positions.len() > MAX_REPLACEMENTS {
+            return Err(too_many());
+        }
         // Bounded before replacing, so no intermediate text outgrows the cap.
         let size = (text.len() - positions.len() * old.len())
             .saturating_add(positions.len().saturating_mul(new.len()));
-        if size > MAX_NOTE_BYTES {
+        if size > cap {
             return Err(VaultError::TooLarge);
         }
         let mut next = String::with_capacity(size);
@@ -147,6 +187,7 @@ pub fn apply_edits(content: &str, edits: &[Edit]) -> Result<Applied> {
         next.push_str(&text[copied..]);
         ranges = ranges.into_iter().map(|r| map_range(&reps, r)).collect();
         ranges.extend(reps.iter().map(|r| (r.new_at, r.new_at + r.new_len)));
+        ranges = merge_ranges(ranges);
         total += reps.len();
         text = next;
     }
@@ -199,11 +240,36 @@ fn trim_newlines_end(s: &str) -> &str {
     s.trim_end_matches(['\n', '\r'])
 }
 
+/// Whether `line` is a list item: `-`, `*` or `+`, or a number with `.`
+/// or `)`, followed by a space (or ending the line), after any indent.
+pub(crate) fn is_list_item(line: &str) -> bool {
+    let line = line.trim_start();
+    let rest = if let Some(rest) = line.strip_prefix(['-', '*', '+']) {
+        rest
+    } else {
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) {
+            return false;
+        }
+        match line[digits..].strip_prefix(['.', ')']) {
+            Some(rest) => rest,
+            None => return false,
+        }
+    };
+    rest.is_empty() || rest.starts_with([' ', '\t'])
+}
+
 /// `content` with `addition` at its end, or at the end of the section under
 /// the first heading whose text is exactly `under_heading` (the section ends
-/// at the next heading of the same or a higher level). Exactly one line
-/// break separates the existing text from the addition. Returns the new
-/// text and the 1-based line where the addition starts.
+/// at the next heading of the same or a higher level). Returns the new text
+/// and the 1-based line where the addition starts.
+///
+/// A blank line separates the addition from the text before it, so it
+/// starts a paragraph of its own, except where it continues a list: when
+/// the last line before it and its own first line are both list items, it
+/// goes on the next line. Nothing separates it from the start of an empty
+/// note. The addition's line breaks are converted to the note's (CRLF when
+/// the note has any).
 pub fn append(
     content: &str,
     addition: &str,
@@ -220,6 +286,13 @@ pub fn append(
     } else {
         "\n"
     };
+    let addition = addition.replace("\r\n", "\n");
+    let addition = if eol == "\n" {
+        addition
+    } else {
+        addition.replace('\n', eol)
+    };
+    let addition = addition.as_str();
     let at = match under_heading {
         None => content.len(),
         Some(wanted) => {
@@ -256,6 +329,11 @@ pub fn append(
     text.push_str(kept);
     if !kept.is_empty() {
         text.push_str(eol);
+        let last_line = kept.rsplit('\n').next().unwrap_or(kept);
+        let first_line = addition.split('\n').next().unwrap_or(addition);
+        if !(is_list_item(last_line) && is_list_item(first_line)) {
+            text.push_str(eol);
+        }
     }
     let first_line = LineIndex::new(&text).line_of(text.len());
     text.push_str(addition);
@@ -291,7 +369,7 @@ mod tests {
         );
         let (text, n, _) = apply_edits("aaaa", &[edit("aa", "b", true)]).unwrap();
         assert_eq!((text.as_str(), n), ("bb", 2));
-        assert_eq!(overlapping_matches("åååå", "åå").len(), 3);
+        assert_eq!(overlapping_matches("åååå", "åå", 10).len(), 3);
     }
 
     #[test]
@@ -393,22 +471,56 @@ mod tests {
     }
 
     #[test]
-    fn append_at_end_puts_exactly_one_line_break_before_the_addition() {
-        assert_eq!(append("a", "b", None).unwrap(), ("a\nb".into(), 2));
-        assert_eq!(append("a\n", "b", None).unwrap(), ("a\nb\n".into(), 2));
+    fn append_at_end_starts_a_paragraph_after_one_blank_line() {
+        assert_eq!(append("a", "b", None).unwrap(), ("a\n\nb".into(), 3));
+        assert_eq!(append("a\n", "b", None).unwrap(), ("a\n\nb\n".into(), 3));
         assert_eq!(
             append("a\n\n\n", "\nb\n", None).unwrap(),
-            ("a\nb\n".into(), 2)
+            ("a\n\nb\n".into(), 3)
         );
         assert_eq!(append("", "b", None).unwrap(), ("b".into(), 1));
         assert_eq!(
             append("a\r\n", "b", None).unwrap(),
-            ("a\r\nb\r\n".into(), 2)
+            ("a\r\n\r\nb\r\n".into(), 3)
         );
         assert!(matches!(
             append("a", "\n", None),
             Err(VaultError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn append_continues_a_list_on_the_next_line() {
+        assert_eq!(append("- a\n", "- b", None).unwrap().0, "- a\n- b\n");
+        assert_eq!(append("1. a\n", "2) b", None).unwrap().0, "1. a\n2) b\n");
+        assert_eq!(
+            append("  * a", "- [ ] b", None).unwrap().0,
+            "  * a\n- [ ] b"
+        );
+        // Text after a list, or a list after text, is set off.
+        assert_eq!(append("- a\n", "b", None).unwrap().0, "- a\n\nb\n");
+        assert_eq!(append("a\n", "- b", None).unwrap().0, "a\n\n- b\n");
+        assert!(!is_list_item("-not a list") && !is_list_item("2024.1 x") && is_list_item("-"));
+    }
+
+    #[test]
+    fn append_uses_the_notes_line_endings_throughout() {
+        let (out, _) = append("a\r\nb\r\n", "c\nd\r\ne", None).unwrap();
+        assert_eq!(out, "a\r\nb\r\n\r\nc\r\nd\r\ne\r\n");
+        let (out, _) = append("a\n", "c\r\nd", None).unwrap();
+        assert_eq!(out, "a\n\nc\nd\n");
+    }
+
+    #[test]
+    fn an_edit_may_shrink_a_note_over_the_limit_but_not_grow_it() {
+        let big = format!("remove me\n{}", "y".repeat(MAX_NOTE_BYTES + 10));
+        let edit = |old: &str, new: &str| Edit {
+            old_string: old.into(),
+            new_string: new.into(),
+            replace_all: false,
+        };
+        assert!(apply_edits(&big, &[edit("remove me\n", "")]).is_ok());
+        assert!(apply_edits(&big, &[edit("remove me", "remove me!")]).is_err());
     }
 
     #[test]
@@ -421,16 +533,50 @@ mod tests {
         );
         assert_eq!(line, 8);
         let (out, _) = append(note, "more", Some("Notes")).unwrap();
-        assert!(out.ends_with("## Notes\ntext\nmore\n"));
+        assert!(out.ends_with("## Notes\ntext\n\nmore\n"));
         let (out, _) = append("## H", "x", Some("H")).unwrap();
-        assert_eq!(out, "## H\nx");
+        assert_eq!(out, "## H\n\nx");
         let (out, _) = append("## H\n## I\n", "x", Some("H")).unwrap();
-        assert_eq!(out, "## H\nx\n## I\n");
+        assert_eq!(out, "## H\n\nx\n## I\n");
+        // A setext heading ends a section too.
+        let (out, _) = append("## A\na\n\nB\n---\nb\n", "x", Some("A")).unwrap();
+        assert_eq!(out, "## A\na\n\nx\n\nB\n---\nb\n");
         assert_eq!(
             append(note, "x", Some("tasks")).unwrap_err(),
             VaultError::HeadingNotFound {
                 available: vec!["Top".into(), "Tasks".into(), "Sub".into(), "Notes".into()]
             }
         );
+    }
+
+    #[test]
+    fn edits_and_replacements_per_call_are_capped() {
+        let edit = |old: &str, new: &str, all: bool| Edit {
+            old_string: old.into(),
+            new_string: new.into(),
+            replace_all: all,
+        };
+        let many: Vec<Edit> = (0..=MAX_EDITS).map(|_| edit("a", "b", true)).collect();
+        assert!(matches!(
+            apply_edits("a", &many),
+            Err(VaultError::InvalidArgument(_))
+        ));
+        let wide = "a".repeat(MAX_REPLACEMENTS + 1);
+        assert!(matches!(
+            apply_edits(&wide, &[edit("a", "b", true)]),
+            Err(VaultError::InvalidArgument(_))
+        ));
+        let half = "a".repeat(MAX_REPLACEMENTS / 2 + 1);
+        assert!(matches!(
+            apply_edits(&half, &[edit("a", "b", true), edit("b", "a", true)]),
+            Err(VaultError::InvalidArgument(_))
+        ));
+        let (_, count, ranges) = apply_edits(
+            &"a".repeat(1000),
+            &[edit("a", "b", true), edit("b", "c", true)],
+        )
+        .unwrap();
+        assert_eq!(count, 2000);
+        assert_eq!(ranges, vec![(0, 1000)]);
     }
 }

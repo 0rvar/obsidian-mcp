@@ -20,24 +20,29 @@ mod sync;
 mod text;
 
 use std::fmt;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
-use livesync_core::{LiveSyncClient, LiveSyncError, SyncBackend};
+use livesync_core::{LiveSyncClient, LiveSyncError, RemoteSettings, SyncBackend};
 use livesync_couchdb::CouchDbBackend;
+use serde::Serialize;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub use edit::{ChangeContext, Edit};
 pub use error::{Result, VaultError};
 pub use ops::{
-    AppendResult, EditResult, HeadingEntry, ListEntry, ListPage, Outline, ReadResult, SearchHit,
-    SearchResults, WriteResult,
+    AppendResult, EditResult, HeadingEntry, ListEntry, ListPage, ListSort, Outline, ReadResult,
+    SearchHit, SearchResults, WriteResult,
 };
 pub use search::Snippet;
 
 /// The largest note a write may produce.
 pub const MAX_NOTE_BYTES: usize = 256 * 1024;
+
+/// How long a check of the vault's remote settings (rebuild lock,
+/// encryption salt) is trusted before a write checks again.
+pub const SETTINGS_RECHECK: Duration = Duration::from_secs(30);
 
 /// How the mirror loads and follows the vault.
 #[derive(Debug, Clone)]
@@ -52,6 +57,9 @@ pub struct VaultOptions {
     pub load_batch: usize,
     /// How long one changes request waits for a change.
     pub longpoll_timeout: Duration,
+    /// How long a check of the remote settings is trusted before a write
+    /// checks again (default [`SETTINGS_RECHECK`]).
+    pub settings_recheck: Duration,
 }
 
 impl Default for VaultOptions {
@@ -61,6 +69,7 @@ impl Default for VaultOptions {
             load_concurrency: 4,
             load_batch: 100,
             longpoll_timeout: Duration::from_secs(60),
+            settings_recheck: SETTINGS_RECHECK,
         }
     }
 }
@@ -105,12 +114,64 @@ impl fmt::Debug for Credentials {
     }
 }
 
+/// What the background sync is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultState {
+    /// The first load has not finished.
+    Loading,
+    /// Loaded and following changes.
+    Ready,
+    /// CouchDB refused the credentials while following changes. Sync has
+    /// stopped and every operation fails with
+    /// [`VaultError::CredentialsRejected`]; signing in again starts a new
+    /// mirror.
+    CredentialsRejected,
+    /// The last several attempts to follow changes failed; the mirror may
+    /// be out of date. Sync keeps retrying.
+    Stalled,
+}
+
+/// The mirror's health, for the server to report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VaultStatus {
+    pub state: VaultState,
+    pub notes: usize,
+    /// When a changes request last succeeded (RFC 3339), if one has.
+    pub last_sync: Option<String>,
+    /// Note documents that could not be decoded (a missing chunk, a
+    /// corrupt document). Each is fetched again when a chunk arrives.
+    pub undecodable_notes: usize,
+    /// Why writes are refused, when they are (see [`VaultError::ReadOnly`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<String>,
+}
+
+/// Health as the sync task records it.
+#[derive(Debug)]
+pub(crate) struct Health {
+    pub state: VaultState,
+    pub last_sync: Option<SystemTime>,
+    pub undecodable: usize,
+}
+
 /// State shared by every handle and the background sync task.
 pub(crate) struct Shared<B: SyncBackend> {
     pub client: LiveSyncClient<B>,
     pub mirror: RwLock<Mirror>,
     pub ready: watch::Sender<bool>,
     pub options: VaultOptions,
+    pub health: Mutex<Health>,
+    /// Set when the vault's settings are not ones this crate writes
+    /// correctly; writes then fail with this reason.
+    pub read_only: Option<String>,
+    /// Whether the connection was opened with a passphrase.
+    pub encrypted: bool,
+    /// The encryption salt the connection's key was derived from.
+    pub salt: String,
+    /// The last check of the remote settings: when, and why writes are
+    /// refused (`None` when they are allowed).
+    pub settings_check: Mutex<Option<(Instant, Option<String>)>>,
 }
 
 use mirror::Mirror;
@@ -127,6 +188,27 @@ impl<B: SyncBackend> Shared<B> {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// Why the remote settings, as last checked, rule out writing.
+    pub fn remote_read_only(&self) -> Option<String> {
+        self.settings_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(_, reason)| reason.clone())
+    }
+
+    pub fn health(&self) -> std::sync::MutexGuard<'_, Health> {
+        self.health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+pub(crate) fn rfc3339_ms(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// Stops the background sync task when the last handle goes.
@@ -223,6 +305,70 @@ const PASSPHRASE_PROBE: usize = 5;
 const OBFUSCATED_START: &str = "f:";
 const OBFUSCATED_END: &str = "f:\u{fff0}";
 
+/// Why the vault's settings rule out writing, or opening it at all.
+///
+/// This crate writes notes the way LiveSync does with end-to-end
+/// encryption, path obfuscation, case-insensitive IDs derived from the
+/// passphrase (`idDerivationVersion` 0) and the V2 (HKDF) encryption
+/// format. Any other setting that changes a note's ID or stored form makes
+/// the vault read-only. A vault encrypted with the V1 format, or encrypted
+/// without path obfuscation, cannot be read either and is refused.
+fn check_settings(settings: &RemoteSettings, passphrase: Option<&str>) -> Result<Option<String>> {
+    let tweaks = &settings.tweak_values;
+    if let Some(algorithm) = tweaks.e2ee_algorithm.as_deref() {
+        if passphrase.is_some() && algorithm != "v2" {
+            return Err(VaultError::Unsupported {
+                reason: "it uses the older (V1) end-to-end encryption format".into(),
+            });
+        }
+    }
+    if passphrase.is_some() && tweaks.use_path_obfuscation == Some(false) {
+        return Err(VaultError::Unsupported {
+            reason: "it is encrypted without path obfuscation".into(),
+        });
+    }
+    let read_only = if passphrase.is_none() {
+        Some("the vault is not end-to-end encrypted, and writing to an unencrypted vault is not supported")
+    } else if tweaks.handle_filename_case_sensitive == Some(true) {
+        Some("the vault treats file names as case-sensitive, which is not supported for writing")
+    } else if tweaks.id_derivation_version.is_some_and(|v| v != 0) {
+        Some("the vault derives document IDs with a separate key, which is not supported for writing")
+    } else if tweaks.path_normalization_version.is_some_and(|v| v > 1) {
+        Some("the vault uses a path normalisation this version does not know")
+    } else {
+        None
+    };
+    Ok(read_only.map(str::to_owned))
+}
+
+/// Why writes must be refused right now, judged from freshly read remote
+/// settings, for a connection opened with `salt`: a LiveSync device is
+/// rebuilding the database (the milestone is locked; LiveSync stops every
+/// device it has not accepted, and this one never registers), the salt
+/// changed (the database was rebuilt, so notes encrypted with this
+/// connection's key could be read by no device), or the settings changed
+/// to ones this crate does not write.
+pub(crate) fn remote_write_block(
+    settings: &RemoteSettings,
+    salt: &str,
+    encrypted: bool,
+) -> Option<String> {
+    if settings.locked {
+        return Some("a LiveSync device is rebuilding the vault's database (it is locked); sign in again once the rebuild is done".into());
+    }
+    if encrypted && settings.pbkdf2salt != salt {
+        return Some(
+            "the vault's database was rebuilt since this session signed in; sign in again".into(),
+        );
+    }
+    let passphrase = encrypted.then_some("x");
+    match check_settings(settings, passphrase) {
+        Ok(reason) => reason,
+        Err(VaultError::Unsupported { reason }) => Some(reason),
+        Err(_) => Some("the vault's settings changed".into()),
+    }
+}
+
 /// A client for `backend` once the credentials are proven to fit the vault:
 ///
 /// - the username and password open the database (else
@@ -236,10 +382,13 @@ const OBFUSCATED_END: &str = "f:\u{fff0}";
 ///   prove the passphrase against and is accepted, with a warning: notes
 ///   written through it are encrypted with that passphrase, and Obsidian
 ///   reports them as undecryptable if it was wrong.
-async fn open_client<B: SyncBackend>(
+///
+/// Also returns why writes must be refused, if they must (see
+/// [`check_settings`]).
+async fn open_client<B: SyncBackend + 'static>(
     backend: B,
     passphrase: Option<&str>,
-) -> Result<LiveSyncClient<B>> {
+) -> Result<(LiveSyncClient<B>, Option<String>, RemoteSettings)> {
     let settings = backend
         .get_remote_settings()
         .await
@@ -264,11 +413,25 @@ async fn open_client<B: SyncBackend>(
         tracing::warn!("the vault holds encrypted notes but no passphrase was given");
         return Err(VaultError::CredentialsRejected);
     }
-    let client =
-        LiveSyncClient::from_remote_settings(backend, passphrase, &settings).map_err(|error| {
-            tracing::warn!(%error, "the vault's remote settings are not supported");
-            VaultError::Unavailable
-        })?;
+    let read_only = check_settings(&settings, passphrase)?;
+    // Key derivation (PBKDF2, 310,000 rounds) runs on the blocking pool so
+    // it never holds up the async workers.
+    let owned_passphrase = passphrase.map(str::to_owned);
+    let owned_settings = settings.clone();
+    let client = tokio::task::spawn_blocking(move || {
+        LiveSyncClient::from_remote_settings(backend, owned_passphrase.as_deref(), &owned_settings)
+    })
+    .await
+    .map_err(|error| {
+        tracing::warn!(%error, "key derivation did not finish");
+        VaultError::Unavailable
+    })?
+    .map_err(|error| {
+        tracing::warn!(%error, "the vault's remote settings are not supported");
+        VaultError::Unsupported {
+            reason: "its chunking or hashing settings are not supported".into(),
+        }
+    })?;
     if passphrase.is_some() {
         let docs = client
             .backend()
@@ -288,7 +451,10 @@ async fn open_client<B: SyncBackend>(
             return Err(VaultError::CredentialsRejected);
         }
     }
-    Ok(client)
+    if let Some(reason) = &read_only {
+        tracing::warn!(reason, "the vault is read-only");
+    }
+    Ok((client, read_only, settings))
 }
 
 impl<B: SyncBackend + 'static> Vault<B> {
@@ -300,7 +466,9 @@ impl<B: SyncBackend + 'static> Vault<B> {
         passphrase: Option<&str>,
         options: VaultOptions,
     ) -> Result<Self> {
-        let client = open_client(backend, passphrase).await?;
+        let (client, read_only, settings) = open_client(backend, passphrase).await?;
+        let encrypted = passphrase.is_some();
+        let remote_block = remote_write_block(&settings, &settings.pbkdf2salt, encrypted);
         let (ready, _) = watch::channel(false);
         let ready_timeout = options.ready_timeout;
         let shared = Arc::new(Shared {
@@ -308,6 +476,15 @@ impl<B: SyncBackend + 'static> Vault<B> {
             mirror: RwLock::new(Mirror::default()),
             ready,
             options,
+            health: Mutex::new(Health {
+                state: VaultState::Loading,
+                last_sync: None,
+                undecodable: 0,
+            }),
+            read_only,
+            encrypted,
+            salt: settings.pbkdf2salt.clone(),
+            settings_check: Mutex::new(Some((Instant::now(), remote_block))),
         });
         let task = tokio::spawn(sync::run(shared.clone()));
         Ok(Self {
@@ -346,5 +523,46 @@ impl<B: SyncBackend + 'static> Vault<B> {
     /// The number of notes in the mirror.
     pub fn note_count(&self) -> usize {
         self.shared.read().len()
+    }
+
+    /// The mirror's health.
+    pub fn status(&self) -> VaultStatus {
+        let notes = self.note_count();
+        let health = self.shared.health();
+        VaultStatus {
+            state: health.state,
+            notes,
+            last_sync: health.last_sync.map(|t| {
+                chrono::DateTime::<chrono::Utc>::from(t)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            }),
+            undecodable_notes: health.undecodable,
+            read_only: self
+                .shared
+                .read_only
+                .clone()
+                .or_else(|| self.shared.remote_read_only()),
+        }
+    }
+
+    /// Why writes are refused, if they are, as last checked.
+    pub fn read_only(&self) -> Option<String> {
+        self.shared
+            .read_only
+            .clone()
+            .or_else(|| self.shared.remote_read_only())
+    }
+
+    /// Paths of mirrored notes stored in a shape LiveSync itself does not
+    /// write (by an earlier version of this crate). Editing one through
+    /// these tools rewrites it in LiveSync's shape.
+    pub fn legacy_shape_paths(&self) -> Vec<String> {
+        self.shared
+            .read()
+            .notes
+            .iter()
+            .filter(|(_, note)| note.legacy_shape)
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 }
