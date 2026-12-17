@@ -12,12 +12,16 @@ use zeroize::Zeroizing;
 
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
-/// Upper bound on what `open` will even try to decode.
-const MAX_TOKEN_LEN: usize = 8192;
+/// Upper bound on a sealed value. `seal` refuses to produce a longer one,
+/// so everything it hands out opens again.
+pub(crate) const MAX_TOKEN_LEN: usize = 8192;
+
+/// The payload would make a sealed value longer than `MAX_TOKEN_LEN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TooLarge;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Purpose {
-    Code,
     Access,
     Refresh,
     Static,
@@ -28,7 +32,6 @@ pub(crate) enum Purpose {
 impl Purpose {
     fn aad(self) -> &'static [u8] {
         match self {
-            Purpose::Code => b"obsidian-auth/v1/code",
             Purpose::Access => b"obsidian-auth/v1/access",
             Purpose::Refresh => b"obsidian-auth/v1/refresh",
             Purpose::Static => b"obsidian-auth/v1/static",
@@ -48,8 +51,11 @@ impl Sealer {
         Self { cipher }
     }
 
-    pub(crate) fn seal<T: Serialize>(&self, purpose: Purpose, value: &T) -> String {
+    pub(crate) fn seal<T: Serialize>(&self, purpose: Purpose, value: &T) -> Result<String, TooLarge> {
         let plain = Zeroizing::new(serde_json::to_vec(value).expect("payload serializes"));
+        if (NONCE_LEN + plain.len() + TAG_LEN).div_ceil(3) * 4 > MAX_TOKEN_LEN {
+            return Err(TooLarge);
+        }
         let mut nonce_bytes = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce_bytes).expect("system random source");
         let nonce = XNonce::from(nonce_bytes);
@@ -60,7 +66,7 @@ impl Sealer {
         let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ct);
-        URL_SAFE_NO_PAD.encode(out)
+        Ok(URL_SAFE_NO_PAD.encode(out))
     }
 
     /// Returns `None` for anything that isn't a token of this purpose sealed
@@ -102,21 +108,20 @@ mod tests {
     #[test]
     fn round_trip() {
         let s = Sealer::new(&[1; 32]);
-        let t = s.seal(Purpose::Access, &p());
+        let t = s.seal(Purpose::Access, &p()).unwrap();
         assert_eq!(s.open::<P>(Purpose::Access, &t), Some(p()));
     }
 
     #[test]
     fn nonces_differ() {
         let s = Sealer::new(&[1; 32]);
-        assert_ne!(s.seal(Purpose::Access, &p()), s.seal(Purpose::Access, &p()));
+        assert_ne!(s.seal(Purpose::Access, &p()).unwrap(), s.seal(Purpose::Access, &p()).unwrap());
     }
 
     #[test]
     fn cross_purpose_rejected() {
         let s = Sealer::new(&[1; 32]);
         let all = [
-            Purpose::Code,
             Purpose::Access,
             Purpose::Refresh,
             Purpose::Static,
@@ -124,7 +129,7 @@ mod tests {
             Purpose::Csrf,
         ];
         for a in all {
-            let t = s.seal(a, &p());
+            let t = s.seal(a, &p()).unwrap();
             for b in all {
                 assert_eq!(s.open::<P>(b, &t).is_some(), a == b, "{a:?} opened as {b:?}");
             }
@@ -133,14 +138,14 @@ mod tests {
 
     #[test]
     fn other_key_rejected() {
-        let t = Sealer::new(&[1; 32]).seal(Purpose::Access, &p());
+        let t = Sealer::new(&[1; 32]).seal(Purpose::Access, &p()).unwrap();
         assert!(Sealer::new(&[2; 32]).open::<P>(Purpose::Access, &t).is_none());
     }
 
     #[test]
     fn tampered_rejected() {
         let s = Sealer::new(&[1; 32]);
-        let t = s.seal(Purpose::Access, &p());
+        let t = s.seal(Purpose::Access, &p()).unwrap();
         let mut raw = URL_SAFE_NO_PAD.decode(&t).unwrap();
         for i in [0, NONCE_LEN, raw.len() - 1] {
             raw[i] ^= 1;
@@ -150,5 +155,29 @@ mod tests {
         assert!(s.open::<P>(Purpose::Access, &t[..t.len() - 2]).is_none());
         assert!(s.open::<P>(Purpose::Access, "").is_none());
         assert!(s.open::<P>(Purpose::Access, "not base64 !!").is_none());
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn seal_refuses_what_open_would_refuse() {
+        let s = Sealer::new(&[1; 32]);
+        // Every length around the limit: what seal returns always opens.
+        let mut largest = 0;
+        for n in 6000..6200 {
+            let v = "a".repeat(n);
+            match s.seal(Purpose::Access, &v) {
+                Ok(t) => {
+                    assert!(t.len() <= MAX_TOKEN_LEN);
+                    assert_eq!(s.open::<String>(Purpose::Access, &t), Some(v));
+                    largest = n;
+                }
+                Err(TooLarge) => assert!(n > largest),
+            }
+        }
+        assert!(largest > 6000 && largest < 6199, "{largest}");
     }
 }

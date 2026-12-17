@@ -13,10 +13,11 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::authorize::{param, parse_params, same_resource, valid_pkce_string, Params};
-use crate::claims::{CodeClaims, TokenClaims};
+use crate::claims::TokenClaims;
+use crate::codes::CodeEntry;
 use crate::seal::Purpose;
 use crate::state::{GrantKind, RefreshState};
-use crate::{random_id, Auth, VaultCredentials, ACCESS_TTL, REFRESH_GRACE, REFRESH_TTL};
+use crate::{random_id, Auth, VaultCredentials, ACCESS_TTL, PREVIOUS_REFRESH_WINDOW, REFRESH_TTL};
 
 fn no_store(mut resp: Response) -> Response {
     let h = resp.headers_mut();
@@ -57,17 +58,28 @@ async fn exchange_code(auth: &Auth, p: &Params) -> Response {
     let Some(code) = param(p, "code") else {
         return error(StatusCode::BAD_REQUEST, "invalid_request", "code is required");
     };
-    let Some(c) = auth.inner.sealer.open::<CodeClaims>(Purpose::Code, code) else {
-        return invalid_grant("invalid authorization code");
-    };
     let now = auth.now();
-    if now >= c.exp {
-        return invalid_grant("authorization code expired");
-    }
+    // Held until the code is marked used, so one code yields one grant.
+    let mut codes = auth.inner.codes.lock().await;
+    let c = match codes.get(now, code) {
+        None => return invalid_grant("invalid or expired authorization code"),
+        Some(CodeEntry::Used { grant, .. }) => {
+            // A second use also revokes what the first produced
+            // (RFC 6749 §4.1.2).
+            let grant = grant.clone();
+            drop(codes);
+            tracing::warn!("authorization code reused; revoking the grant it produced");
+            auth.revoke_fail_closed(&grant).await;
+            return invalid_grant("authorization code already used");
+        }
+        Some(CodeEntry::Pending(c)) => c,
+    };
     if param(p, "client_id") != Some(c.client_id.as_str()) {
         return invalid_grant("client_id does not match the authorization code");
     }
-    if param(p, "redirect_uri") != Some(c.redirect_uri.as_str()) {
+    // OAuth 2.1 lets a PKCE client leave redirect_uri out here; when sent, it
+    // must be the one the code was issued for.
+    if param(p, "redirect_uri").is_some_and(|r| r != c.redirect_uri) {
         return invalid_grant("redirect_uri does not match the authorization code");
     }
     if let Some(r) = param(p, "resource") {
@@ -81,19 +93,11 @@ async fn exchange_code(auth: &Auth, p: &Params) -> Response {
     if !pkce_matches(verifier, &c.challenge) {
         return invalid_grant("code_verifier does not match");
     }
+    let creds = c.creds.clone();
+    let client_id = c.client_id.clone();
+    let scope = c.scope.clone();
 
-    // Single use: the check and the mark happen under one lock. A second use
-    // also revokes what the first produced (RFC 6749 §4.1.2).
-    let mut used = auth.inner.used_codes.lock().await;
-    used.retain(|_, (exp, _)| *exp > now);
-    if let Some((_, grant)) = used.get(&c.jti) {
-        let grant = grant.clone();
-        drop(used);
-        tracing::warn!("authorization code reused; revoking the grant it produced");
-        auth.delete_grant(&grant).await;
-        return invalid_grant("authorization code already used");
-    }
-    let label = auth.find_client(&c.client_id).map(|cl| cl.name.clone()).unwrap_or_else(|| c.client_id.clone());
+    let label = auth.find_client(&client_id).map(|cl| cl.name.clone()).unwrap_or_else(|| client_id.clone());
     let refresh_id = random_id();
     let grant = match auth
         .create_grant(
@@ -109,10 +113,10 @@ async fn exchange_code(auth: &Auth, p: &Params) -> Response {
             return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "could not save the grant");
         }
     };
-    used.insert(c.jti.clone(), (c.exp, grant.clone()));
-    drop(used);
+    codes.consume(code, grant.clone());
+    drop(codes);
     tracing::info!(grant_id = %grant, "exchanged an authorization code");
-    token_pair(auth, &grant, &refresh_id, now, &c.creds, &c.client_id, c.scope.as_deref())
+    token_pair(auth, &grant, &refresh_id, now, &creds, &client_id, scope.as_deref())
 }
 
 fn token_pair(
@@ -149,6 +153,12 @@ fn token_pair(
             scope: scope.map(Into::into),
         },
     );
+    // Consent and the static-token form check the size up front; this is
+    // the backstop.
+    let (Ok(access), Ok(refresh)) = (access, refresh) else {
+        tracing::error!(grant_id = %grant, "tokens for this grant exceed the sealed-size limit");
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "token too large");
+    };
     let mut body = json!({
         "access_token": access,
         "token_type": "Bearer",
@@ -201,18 +211,14 @@ async fn refresh(auth: &Auth, p: &Params) -> Response {
         rs.replaced_at = Some(now);
         rs.issued = now;
         (new_id, now)
-    } else if rs.previous.as_deref() == Some(t.jti.as_str()) && rs.replaced_at.is_some_and(|at| now < at + REFRESH_GRACE) {
+    } else if rs.previous.as_deref() == Some(t.jti.as_str()) && rs.replaced_at.is_some_and(|at| now < at + PREVIOUS_REFRESH_WINDOW) {
         // A racing refresher with the token just replaced gets the current
         // refresh token again (same id, so either copy keeps working).
         (rs.current.clone(), rs.issued)
     } else {
         let gid = t.gid.clone();
-        store.remove(&gid);
-        let snap = store.snapshot();
         drop(store);
-        if let Err(e) = auth.persist(snap).await {
-            tracing::error!(error = %e, "saving the grant list after refresh-token reuse failed");
-        }
+        auth.revoke_fail_closed(&gid).await;
         tracing::warn!(grant_id = %gid, "old refresh token reused; grant revoked");
         return invalid_grant("refresh token already used");
     };

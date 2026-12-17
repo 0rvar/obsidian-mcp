@@ -3,8 +3,11 @@
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// The vault login a token carries. Never stored on the server; it exists only
-/// inside sealed tokens and in memory while a request is handled.
+/// The vault login a grant uses. Nothing secret is written to disk: on the
+/// wire the credentials travel only inside sealed tokens, and the state file
+/// lists grants without them. The running process does hold them in memory:
+/// pending authorization codes, the requests in flight, and whatever the
+/// server keeps for active grants (an open vault per grant, for instance).
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct VaultCredentials {
     #[serde(rename = "u")]
@@ -23,21 +26,6 @@ impl std::fmt::Debug for VaultCredentials {
             .field("passphrase", &self.passphrase.as_ref().map(|_| "<redacted>"))
             .finish()
     }
-}
-
-/// An authorization code.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct CodeClaims {
-    pub jti: String,
-    pub iat: u64,
-    pub exp: u64,
-    pub creds: VaultCredentials,
-    pub client_id: String,
-    pub redirect_uri: String,
-    pub challenge: String,
-    pub resource: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
 }
 
 /// Access, refresh and static tokens. `exp` is absent only for static tokens.

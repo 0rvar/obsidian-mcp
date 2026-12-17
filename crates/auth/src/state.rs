@@ -63,7 +63,11 @@ impl Store {
     /// Reads the grant list. Blocking; called once at startup.
     pub(crate) fn load(state_dir: &Path) -> Result<Self, Error> {
         create_private_dir(state_dir)?;
+        check_private(state_dir)?;
         let path = file_path(state_dir);
+        if path.exists() {
+            check_private(&path)?;
+        }
         let grants = match std::fs::read(&path) {
             Ok(bytes) => {
                 let f: FileFormat = serde_json::from_slice(&bytes)
@@ -95,14 +99,23 @@ impl Store {
         self.grants.push(g);
     }
 
-    pub(crate) fn remove(&mut self, id: &str) -> bool {
-        let before = self.grants.len();
-        self.grants.retain(|g| g.id != id);
-        self.grants.len() != before
+    pub(crate) fn take(&mut self, id: &str) -> Option<Grant> {
+        let i = self.grants.iter().position(|g| g.id == id)?;
+        Some(self.grants.remove(i))
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.grants.clear();
+    pub(crate) fn take_all(&mut self) -> Vec<Grant> {
+        std::mem::take(&mut self.grants)
+    }
+
+    /// Puts back grants taken out, skipping any id that is present again.
+    pub(crate) fn restore(&mut self, grants: Vec<Grant>) {
+        for g in grants {
+            if !self.grants.iter().any(|x| x.id == g.id) {
+                self.grants.push(g);
+            }
+        }
+        self.grants.sort_by_key(|g| g.created);
     }
 
     /// Serializes the current list. Cheap; meant to be taken under the lock
@@ -181,6 +194,22 @@ fn write_file(path: &Path, body: &[u8]) -> Result<(), Error> {
     if let Some(dir) = path.parent() {
         if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a path that group or other can read, write or enter.
+fn check_private(path: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(Error::StateFile(format!(
+                "{} has mode {mode:03o}; it must not be accessible to group or other (chmod go-rwx)",
+                path.display()
+            )));
         }
     }
     Ok(())

@@ -15,7 +15,7 @@ serde_json = "1"
 sha2 = "0.10"
 subtle = "2.6"
 thiserror = "2"
-tokio = { version = "1", features = ["sync", "fs"] }
+tokio = { version = "1", features = ["sync", "fs", "rt", "time"] }
 tower = "0.5"
 tracing = "0.1"
 url = "2"
@@ -23,4 +23,4 @@ zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }

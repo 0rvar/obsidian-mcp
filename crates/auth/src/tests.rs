@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::{
@@ -30,11 +30,28 @@ const PUBLIC: &str = "203.0.113.9:5555";
 const PW: &str = "vault-password-7f3a9c";
 const PP: &str = "e2ee-passphrase-4b1d8e";
 
-struct Fake;
+/// Accepts alice with PW and PP. "down" is Unavailable, "slow" is rejected
+/// after a short wait, "hang" never answers. Counts calls and how many run at
+/// once.
+#[derive(Default)]
+struct Fake {
+    calls: AtomicUsize,
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+}
 
 #[async_trait::async_trait]
 impl CredentialVerifier for Fake {
     async fn verify(&self, c: &VaultCredentials) -> Result<(), VerifyError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(now, Ordering::SeqCst);
+        match c.username.as_str() {
+            "slow" => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            "hang" => std::future::pending::<()>().await,
+            _ => {}
+        }
+        self.active.fetch_sub(1, Ordering::SeqCst);
         match (c.username.as_str(), c.password.as_str(), c.passphrase.as_deref()) {
             ("down", _, _) => Err(VerifyError::Unavailable),
             ("alice", PW, Some(PP)) => Ok(()),
@@ -45,6 +62,7 @@ impl CredentialVerifier for Fake {
 
 struct T {
     auth: Auth,
+    fake: Arc<Fake>,
     app: Router,
     dir: PathBuf,
 }
@@ -82,6 +100,9 @@ fn config(dir: &std::path::Path) -> AuthConfig {
         dir.to_path_buf(),
     );
     cfg.lan_deny = vec!["10.20.20.1/32".parse().unwrap()];
+    // Clients connect directly; `lan_only_routes_behind_proxy` covers the
+    // proxy mode.
+    cfg.trusted_proxies = Vec::new();
     cfg
 }
 
@@ -95,8 +116,9 @@ fn app_for(auth: &Auth) -> Router {
 
 async fn setup() -> T {
     let dir = std::env::temp_dir().join(format!("obsidian-auth-test-{}", random_id()));
-    let auth = Auth::new(config(&dir), Arc::new(Fake)).await.unwrap();
-    T { app: app_for(&auth), auth, dir }
+    let fake = Arc::new(Fake::default());
+    let auth = Auth::new(config(&dir), fake.clone()).await.unwrap();
+    T { app: app_for(&auth), auth, fake, dir }
 }
 
 fn form(pairs: &[(&str, &str)]) -> String {
@@ -114,20 +136,34 @@ fn extract(html: &str, name: &str) -> String {
     html[start..end].replace("&amp;", "&")
 }
 
+async fn send_to(app: Router, mut req: Request<Body>, peer: Option<&str>) -> Resp {
+    if let Some(p) = peer {
+        req.extensions_mut().insert(ConnectInfo::<SocketAddr>(p.parse().unwrap()));
+    }
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    Resp { status, headers, body }
+}
+
+/// A form post as a browser sends it from one of the server's own pages.
+fn browser_post(uri: &str, body: String) -> Request<Body> {
+    Request::post(uri)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ORIGIN, "https://obsidian.example")
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::from(body))
+        .unwrap()
+}
+
 impl T {
     fn advance(&self, secs: u64) {
         self.auth.inner.clock_offset.fetch_add(secs, Ordering::Relaxed);
     }
 
-    async fn send(&self, mut req: Request<Body>, peer: Option<&str>) -> Resp {
-        if let Some(p) = peer {
-            req.extensions_mut().insert(ConnectInfo::<SocketAddr>(p.parse().unwrap()));
-        }
-        let resp = self.app.clone().oneshot(req).await.unwrap();
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-        Resp { status, headers, body }
+    async fn send(&self, req: Request<Body>, peer: Option<&str>) -> Resp {
+        send_to(self.app.clone(), req, peer).await
     }
 
     async fn get(&self, uri: &str, peer: &str) -> Resp {
@@ -135,15 +171,16 @@ impl T {
     }
 
     async fn post_form(&self, uri: &str, body: String, peer: &str) -> Resp {
-        let req = Request::post(uri)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(body))
-            .unwrap();
-        self.send(req, Some(peer)).await
+        self.send(browser_post(uri, body), Some(peer)).await
     }
 
+    /// A token request as Claude's backend sends it: no browser headers.
     async fn token(&self, pairs: &[(&str, &str)]) -> Resp {
-        self.post_form("/token", form(pairs), PUBLIC).await
+        let req = Request::post("/token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form(pairs)))
+            .unwrap();
+        self.send(req, Some(PUBLIC)).await
     }
 
     async fn call_mcp(&self, token: Option<&str>) -> Resp {
@@ -200,6 +237,9 @@ impl T {
         let (page, verifier) = self.consent().await;
         let r = self.submit_consent(&page, "alice", PW, PP).await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        // The redirect's own policy governs the Referer of the request to the
+        // callback; same-origin sends none to another origin.
+        assert_eq!(r.headers[header::REFERRER_POLICY], "same-origin");
         let loc = r.location();
         assert_eq!(format!("{}://{}{}", loc.scheme(), loc.host_str().unwrap(), loc.path()), REDIRECT);
         assert_eq!(query_param(&loc, "state").as_deref(), Some("st&ate"));
@@ -283,10 +323,13 @@ async fn full_flow() {
     for (h, v) in [
         (header::CACHE_CONTROL, "no-store"),
         (header::X_FRAME_OPTIONS, "DENY"),
-        (header::REFERRER_POLICY, "no-referrer"),
+        (header::REFERRER_POLICY, "same-origin"),
     ] {
         assert_eq!(page.headers[h], v);
     }
+    assert!(page.body.contains(
+        "Approve only if you started this yourself in Claude a moment ago. Anyone can send you a link to this page."
+    ));
     let csp = page.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
     assert!(csp.starts_with("default-src 'none'"), "{csp}");
     assert!(csp.contains("form-action 'self' https://claude.ai"), "{csp}");
@@ -349,8 +392,9 @@ async fn state_file_has_no_secrets_and_survives_restart() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
-    let again = Auth::new(config(&t.dir), Arc::new(Fake)).await.unwrap();
-    let t2 = T { app: app_for(&again), auth: again, dir: t.dir.join("unused") };
+    let fake = Arc::new(Fake::default());
+    let again = Auth::new(config(&t.dir), fake.clone()).await.unwrap();
+    let t2 = T { app: app_for(&again), auth: again, fake, dir: t.dir.join("unused") };
     assert_eq!(t2.call_mcp(Some(&access)).await.status, StatusCode::OK);
 }
 
@@ -526,19 +570,33 @@ async fn consent_post_checks() {
     assert_eq!(t.post_form("/authorize", ok(&authreq, &authreq), LAN).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(t.post_form("/authorize", ok(&csrf, &csrf), LAN).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(t.post_form("/authorize", ok("x", &csrf), LAN).await.status, StatusCode::BAD_REQUEST);
-    // Cross-site posts.
-    for (h, v) in [("origin", "https://evil.example"), ("sec-fetch-site", "cross-site"), ("origin", "null")] {
-        let req = Request::post("/authorize").header(h, v).body(Body::from(ok(&authreq, &csrf))).unwrap();
-        assert_eq!(t.send(req, Some(LAN)).await.status, StatusCode::FORBIDDEN, "{h}: {v}");
+    // Cross-site posts, and the opaque origin a page with
+    // `Referrer-Policy: no-referrer` would make the browser send.
+    for (origin, site) in [
+        (Some("https://evil.example"), None),
+        (Some("https://evil.example"), Some("cross-site")),
+        (None, Some("cross-site")),
+        (None, Some("same-site")),
+        (Some("null"), Some("same-origin")),
+        (Some("null"), None),
+    ] {
+        let mut b = Request::post("/authorize");
+        if let Some(o) = origin {
+            b = b.header(header::ORIGIN, o);
+        }
+        if let Some(s) = site {
+            b = b.header("sec-fetch-site", s);
+        }
+        let req = b.body(Body::from(ok(&authreq, &csrf))).unwrap();
+        assert_eq!(t.send(req, Some(LAN)).await.status, StatusCode::FORBIDDEN, "{origin:?} {site:?}");
     }
-    let req = Request::post("/authorize")
-        .header("origin", "https://obsidian.example")
-        .header("sec-fetch-site", "same-origin")
-        .body(Body::from(ok(&authreq, &csrf)))
-        .unwrap();
-    assert_eq!(t.send(req, Some(LAN)).await.status, StatusCode::SEE_OTHER);
-    // The sealed request expires after 10 minutes.
-    t.advance(601);
+    // What a browser sends from the page itself.
+    assert_eq!(t.post_form("/authorize", ok(&authreq, &csrf), LAN).await.status, StatusCode::SEE_OTHER);
+    // The sealed request lasts 3 minutes.
+    t.advance(179);
+    let r = t.post_form("/authorize", ok(&authreq, &t.auth.csrf("authorize")), LAN).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    t.advance(2);
     let r = t.post_form("/authorize", ok(&authreq, &t.auth.csrf("authorize")), LAN).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.body.contains("expired"));
@@ -575,11 +633,27 @@ async fn old_refresh_token_kills_the_grant() {
     let t = setup().await;
     let (access, r0) = t.login().await;
     let r1 = t.refresh(&r0).await.json()["refresh_token"].as_str().unwrap().to_string();
-    t.advance(61);
+    // A late retry with the replaced token works for an hour.
+    t.advance(PREVIOUS_REFRESH_WINDOW - 1);
+    assert_eq!(t.refresh(&r0).await.status, StatusCode::OK);
+    t.advance(1);
     assert_invalid_grant(&t.refresh(&r0).await);
     assert_eq!(t.grant_count(), 0);
     assert_invalid_grant(&t.refresh(&r1).await);
     assert_eq!(t.call_mcp(Some(&access)).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn refresh_token_older_than_the_previous_kills_the_grant() {
+    let t = setup().await;
+    let (_, r0) = t.login().await;
+    let r1 = t.refresh(&r0).await.json()["refresh_token"].as_str().unwrap().to_string();
+    let r2 = t.refresh(&r1).await.json()["refresh_token"].as_str().unwrap().to_string();
+    // r1 is the previous token now; r0 is older and revokes at once.
+    t.advance(5);
+    assert_invalid_grant(&t.refresh(&r0).await);
+    assert_eq!(t.grant_count(), 0);
+    assert_invalid_grant(&t.refresh(&r2).await);
 }
 
 #[tokio::test]
@@ -685,17 +759,6 @@ async fn lan_only_routes() {
     assert_eq!(t.get("/tokens", LAN).await.status, StatusCode::OK);
     assert_eq!(t.get("/tokens", "[::ffff:10.20.20.5]:1").await.status, StatusCode::OK);
     assert_eq!(t.get("/tokens/anything", LAN).await.status, StatusCode::NOT_FOUND);
-    let via_proxy = |ip: Option<&str>| {
-        let mut b = Request::get("/tokens");
-        if let Some(ip) = ip {
-            b = b.header("x-real-ip", ip);
-        }
-        b.body(Body::empty()).unwrap()
-    };
-    assert_eq!(t.send(via_proxy(Some("10.20.20.5")), Some("127.0.0.1:9")).await.status, StatusCode::OK);
-    assert_eq!(t.send(via_proxy(Some("203.0.113.9")), Some("127.0.0.1:9")).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(t.send(via_proxy(Some("10.20.20.1")), Some("127.0.0.1:9")).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(t.send(via_proxy(None), Some("127.0.0.1:9")).await.status, StatusCode::FORBIDDEN);
     // POSTs are guarded too.
     assert_eq!(t.post_form("/tokens/revoke-all", String::new(), PUBLIC).await.status, StatusCode::FORBIDDEN);
     // The public endpoints don't need the LAN.
@@ -733,4 +796,273 @@ async fn failed_save_creates_no_grant() {
     let r = t.exchange(&code, &verifier).await;
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
     assert_eq!(t.grant_count(), 0);
+}
+
+#[tokio::test]
+async fn overlong_state_and_scope_are_refused() {
+    let t = setup().await;
+    let ch = URL_SAFE_NO_PAD.encode(Sha256::digest(b"v"));
+    let long_state = "s".repeat(MAX_STATE_LEN + 1);
+    let r = t.get(&t.authorize_uri(&ch, &[("state", &long_state)]), LAN).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let loc = r.location();
+    assert_eq!(query_param(&loc, "error").as_deref(), Some("invalid_request"));
+    assert!(query_param(&loc, "error_description").unwrap().contains("state"));
+    assert!(query_param(&loc, "state").is_none());
+    let long_scope = "notes ".repeat(MAX_SCOPE_LEN);
+    let r = t.get(&t.authorize_uri(&ch, &[("scope", &long_scope)]), LAN).await;
+    let loc = r.location();
+    assert_eq!(query_param(&loc, "error").as_deref(), Some("invalid_request"));
+    assert!(query_param(&loc, "error_description").unwrap().contains("scope"));
+    assert_eq!(query_param(&loc, "state").as_deref(), Some("st&ate"));
+    // At the limits, the whole flow still works: the sealed request and the
+    // code stay openable.
+    let max_state = "s".repeat(MAX_STATE_LEN);
+    let max_scope = "n".repeat(MAX_SCOPE_LEN);
+    let verifier = format!("{}{}", random_id(), random_id());
+    let ch = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let page = t.get(&t.authorize_uri(&ch, &[("state", &max_state), ("scope", &max_scope)]), LAN).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let r = t.submit_consent(&page, "alice", PW, PP).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let code = query_param(&r.location(), "code").unwrap();
+    assert_eq!(t.exchange(&code, &verifier).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn failed_save_keeps_revoked_grants() {
+    let t = setup().await;
+    let (a1, _) = t.login().await;
+    let (a2, _) = t.login().await;
+    let page = t.get("/tokens", LAN).await;
+    let csrf = extract(&page.body, "csrf");
+    let id = extract(&page.body, "id");
+    let all_csrf = {
+        let start = page.body.find("/tokens/revoke-all").unwrap();
+        extract(&page.body[start..], "csrf")
+    };
+    let on_disk = std::fs::read_to_string(t.dir.join("tokens.json")).unwrap();
+    t.auth.inner.writer.fail.store(true, Ordering::Relaxed);
+    let r = t.post_form("/tokens/revoke", form(&[("csrf", &csrf), ("id", &id)]), LAN).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(r.body.contains("nothing was revoked"));
+    let r = t.post_form("/tokens/revoke-all", form(&[("csrf", &all_csrf)]), LAN).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(r.body.contains("nothing was revoked"));
+    // Memory agrees with the file: both grants are still there and work.
+    assert_eq!(t.grant_count(), 2);
+    assert_eq!(r.body.matches("<td>Claude</td>").count(), 2);
+    assert_eq!(std::fs::read_to_string(t.dir.join("tokens.json")).unwrap(), on_disk);
+    assert_eq!(t.call_mcp(Some(&a1)).await.status, StatusCode::OK);
+    assert_eq!(t.call_mcp(Some(&a2)).await.status, StatusCode::OK);
+    // Once the disk works, the same forms revoke.
+    t.auth.inner.writer.fail.store(false, Ordering::Relaxed);
+    let r = t.post_form("/tokens/revoke", form(&[("csrf", &csrf), ("id", &id)]), LAN).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(t.grant_count(), 1);
+}
+
+#[tokio::test]
+async fn failed_save_shows_no_static_token() {
+    let t = setup().await;
+    let page = t.get("/tokens", LAN).await;
+    let csrf = extract(&page.body, "csrf");
+    t.auth.inner.writer.fail.store(true, Ordering::Relaxed);
+    let body = form(&[("csrf", &csrf), ("label", "cli"), ("username", "alice"), ("password", PW), ("passphrase", PP)]);
+    let r = t.post_form("/tokens/static", body, LAN).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!r.body.contains("class=\"token\""));
+    assert!(r.body.contains("no token was created"));
+    assert_eq!(t.grant_count(), 0);
+}
+
+#[tokio::test]
+async fn parallel_logins_cannot_pass_the_limit() {
+    let t = setup().await;
+    let (page, _) = t.consent().await;
+    let body = form(&[
+        ("authreq", &extract(&page.body, "authreq")),
+        ("csrf", &extract(&page.body, "csrf")),
+        ("username", "slow"),
+        ("password", "guess"),
+        ("passphrase", PP),
+        ("decision", "approve"),
+    ]);
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let (app, body) = (t.app.clone(), body.clone());
+        set.spawn(async move { send_to(app, browser_post("/authorize", body), Some(LAN)).await.status });
+    }
+    let statuses = set.join_all().await;
+    assert_eq!(t.fake.max_active.load(Ordering::SeqCst), 1, "verifications overlapped");
+    assert_eq!(t.fake.calls.load(Ordering::SeqCst), RATE_MAX_FAILURES);
+    assert_eq!(statuses.iter().filter(|s| **s == StatusCode::UNAUTHORIZED).count(), RATE_MAX_FAILURES);
+    assert_eq!(statuses.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count(), 20 - RATE_MAX_FAILURES);
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_when_another_verification_hangs() {
+    let t = setup().await;
+    let (page, _) = t.consent().await;
+    let post = |user: &str| {
+        form(&[
+            ("authreq", &extract(&page.body, "authreq")),
+            ("csrf", &extract(&page.body, "csrf")),
+            ("username", user),
+            ("password", PW),
+            ("passphrase", PP),
+            ("decision", "approve"),
+        ])
+    };
+    let app = t.app.clone();
+    let hang = post("hang");
+    let stuck = tokio::spawn(async move { send_to(app, browser_post("/authorize", hang), Some(LAN)).await });
+    while t.fake.active.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    // Paused time jumps ahead to the queue wait.
+    let r = t.post_form("/authorize", post("alice"), LAN).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.body.contains("Another sign-in is being checked"));
+    stuck.abort();
+    let _ = stuck.await;
+    let r = t.post_form("/authorize", post("alice"), LAN).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refuses_shared_state_dir_or_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = setup().await;
+    t.login().await;
+    let file = t.dir.join("tokens.json");
+    let set = |p: &std::path::Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    let err = |e: Error| e.to_string();
+
+    set(&file, 0o644);
+    let e = err(Auth::new(config(&t.dir), t.fake.clone()).await.err().expect("refused"));
+    assert!(e.contains(&file.display().to_string()) && e.contains("644"), "{e}");
+    set(&file, 0o600);
+
+    set(&t.dir, 0o750);
+    let e = err(Auth::new(config(&t.dir), t.fake.clone()).await.err().expect("refused"));
+    assert!(e.contains(&t.dir.display().to_string()) && e.contains("750"), "{e}");
+    set(&t.dir, 0o700);
+
+    assert!(Auth::new(config(&t.dir), t.fake.clone()).await.is_ok());
+}
+
+fn via_proxy(ip: Option<&str>) -> Request<Body> {
+    let mut b = Request::get("/tokens");
+    if let Some(ip) = ip {
+        b = b.header("x-real-ip", ip);
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn lan_only_routes_behind_proxy() {
+    let dir = std::env::temp_dir().join(format!("obsidian-auth-test-{}", random_id()));
+    let mut cfg = config(&dir);
+    cfg.trusted_proxies = vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()];
+    let fake = Arc::new(Fake::default());
+    let auth = Auth::new(cfg, fake.clone()).await.unwrap();
+    let t = T { app: app_for(&auth), auth, fake, dir };
+    assert_eq!(t.send(via_proxy(Some("10.20.20.5")), Some("127.0.0.1:9")).await.status, StatusCode::OK);
+    assert_eq!(t.send(via_proxy(Some("10.20.20.5")), Some("[::1]:9")).await.status, StatusCode::OK);
+    assert_eq!(t.send(via_proxy(Some("203.0.113.9")), Some("127.0.0.1:9")).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(t.send(via_proxy(Some("10.20.20.1")), Some("127.0.0.1:9")).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(t.send(via_proxy(None), Some("127.0.0.1:9")).await.status, StatusCode::FORBIDDEN);
+    // A peer that isn't the proxy is refused even from a LAN address, with or
+    // without the header: the proxy moving to an unlisted address fails closed.
+    assert_eq!(t.send(via_proxy(None), Some(LAN)).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(t.send(via_proxy(Some("10.20.20.6")), Some(LAN)).await.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn codes_are_opaque_and_live_in_memory() {
+    let t = setup().await;
+    let (code, verifier) = t.code().await;
+    // 32 random bytes, nothing else: no sealed payload, no credentials.
+    assert_eq!(code.len(), 43);
+    assert_eq!(URL_SAFE_NO_PAD.decode(&code).unwrap().len(), 32);
+    // A restarted server (same key, same state directory) doesn't know it.
+    let fake = Arc::new(Fake::default());
+    let again = Auth::new(config(&t.dir), fake.clone()).await.unwrap();
+    let t2 = T { app: app_for(&again), auth: again, fake, dir: t.dir.join("unused") };
+    assert_invalid_grant(&t2.exchange(&code, &verifier).await);
+    // The issuing server does, once.
+    assert_eq!(t.exchange(&code, &verifier).await.status, StatusCode::OK);
+    assert_invalid_grant(&t.exchange(&code, &verifier).await);
+}
+
+#[tokio::test]
+async fn code_exchange_without_redirect_uri() {
+    let t = setup().await;
+    let (code, verifier) = t.code().await;
+    let r = t
+        .token(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", CLIENT),
+            ("code_verifier", &verifier),
+        ])
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn pending_codes_are_capped() {
+    let t = setup().await;
+    let (page, _) = t.consent().await;
+    for _ in 0..crate::codes::MAX_CODES {
+        assert_eq!(t.submit_consent(&page, "alice", PW, PP).await.status, StatusCode::SEE_OTHER);
+    }
+    let r = t.submit_consent(&page, "alice", PW, PP).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.body.contains("Too many sign-ins"));
+    t.advance(CODE_TTL);
+    assert_eq!(t.submit_consent(&page, "alice", PW, PP).await.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn overlong_credentials_are_refused_before_verification() {
+    let t = setup().await;
+    let (page, _) = t.consent().await;
+    let long = "x".repeat(MAX_CREDENTIAL_LEN + 1);
+    let r = t.submit_consent(&page, "alice", &long, PP).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("at most 1024 bytes"), "{}", r.body);
+    let tokens = t.get("/tokens", LAN).await;
+    let body = form(&[
+        ("csrf", &extract(&tokens.body, "csrf")),
+        ("label", "x"),
+        ("username", "alice"),
+        ("password", PW),
+        ("passphrase", &long),
+    ]);
+    assert_eq!(t.post_form("/tokens/static", body, LAN).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(t.fake.calls.load(Ordering::SeqCst), 0);
+    // At the limit, every field full, the tokens still fit.
+    let max = "y".repeat(MAX_CREDENTIAL_LEN);
+    let creds = VaultCredentials { username: max.clone(), password: max.clone(), passphrase: Some(max) };
+    assert!(t.auth.token_fits(&creds, Some(CLIENT), Some(&"s".repeat(MAX_SCOPE_LEN))));
+}
+
+#[tokio::test]
+async fn server_can_revoke_a_grant() {
+    let t = setup().await;
+    let (access, refresh) = t.login().await;
+    let grant = t.call_mcp(Some(&access)).await.body.split_once(' ').unwrap().1.to_string();
+    t.auth.inner.writer.fail.store(true, Ordering::Relaxed);
+    assert!(!t.auth.revoke_grant(&grant).await);
+    assert_eq!(t.call_mcp(Some(&access)).await.status, StatusCode::OK, "kept when not saved");
+    t.auth.inner.writer.fail.store(false, Ordering::Relaxed);
+    assert!(t.auth.revoke_grant(&grant).await);
+    let r = t.call_mcp(Some(&access)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.headers[header::WWW_AUTHENTICATE].to_str().unwrap().contains("invalid_token"));
+    assert_invalid_grant(&t.refresh(&refresh).await);
+    assert!(t.auth.revoke_grant(&grant).await, "unknown id");
 }

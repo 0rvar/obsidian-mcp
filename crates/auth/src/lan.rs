@@ -17,13 +17,20 @@ fn contains(nets: &[IpNet], ip: IpAddr) -> bool {
 }
 
 impl LanPolicy {
-    /// The client's address: the socket peer, or the `X-Real-IP` header when
-    /// the peer is a trusted proxy. `None` when a trusted proxy didn't send a
-    /// usable header.
+    /// The client's address. With no trusted proxies configured, that is the
+    /// socket peer. With some configured, the server runs behind a proxy, and
+    /// only requests from it count: the client is its `X-Real-IP` header,
+    /// and any other peer gets `None`. Otherwise a proxy whose address
+    /// changed to one outside the list, but inside the LAN ranges, would
+    /// make every public request look like a LAN client. `None` too when the
+    /// proxy didn't send a usable header.
     pub(crate) fn client_ip(&self, peer: SocketAddr, headers: &HeaderMap) -> Option<IpAddr> {
         let peer = peer.ip().to_canonical();
-        if !contains(&self.trusted_proxies, peer) {
+        if self.trusted_proxies.is_empty() {
             return Some(peer);
+        }
+        if !contains(&self.trusted_proxies, peer) {
+            return None;
         }
         let mut values = headers.get_all("x-real-ip").iter();
         let value = values.next()?;
@@ -67,32 +74,48 @@ mod tests {
         s.parse().unwrap()
     }
 
+    fn direct() -> LanPolicy {
+        LanPolicy { trusted_proxies: Vec::new(), ..policy() }
+    }
+
     #[test]
-    fn matrix() {
-        let p = policy();
-        // Direct peers.
+    fn direct_mode() {
+        let p = direct();
         assert!(p.allows(sa("10.20.20.5:1234"), &hdr(None)));
         assert!(!p.allows(sa("203.0.113.9:1234"), &hdr(None)));
         assert!(!p.allows(sa("10.20.20.1:1234"), &hdr(None)), "gateway is denied");
-        // A header from an untrusted peer is ignored.
+        // The header means nothing without a trusted proxy.
         assert!(!p.allows(sa("203.0.113.9:1234"), &hdr(Some("10.20.20.5"))));
         assert!(p.allows(sa("10.20.20.5:1"), &hdr(Some("203.0.113.9"))));
+        assert!(!p.allows(sa("127.0.0.1:1"), &hdr(Some("10.20.20.5"))));
+        // IPv4-mapped IPv6 and IPv6.
+        assert!(p.allows(sa("[::ffff:10.20.20.5]:1"), &hdr(None)));
+        assert!(!p.allows(sa("[::ffff:10.20.20.1]:1"), &hdr(None)));
+        assert!(p.allows(sa("[fd00::5]:1"), &hdr(None)));
+    }
+
+    #[test]
+    fn proxy_mode() {
+        let p = policy();
         // Through the trusted proxy.
         assert!(p.allows(sa("127.0.0.1:1"), &hdr(Some("10.20.20.5"))));
         assert!(p.allows(sa("[::1]:1"), &hdr(Some("10.20.20.5"))));
+        assert!(p.allows(sa("127.0.0.1:1"), &hdr(Some("fd00::5"))));
         assert!(!p.allows(sa("127.0.0.1:1"), &hdr(Some("203.0.113.9"))));
         assert!(!p.allows(sa("127.0.0.1:1"), &hdr(Some("10.20.20.1"))));
         assert!(!p.allows(sa("127.0.0.1:1"), &hdr(None)), "missing header");
         assert!(!p.allows(sa("127.0.0.1:1"), &hdr(Some("garbage"))));
         assert!(!p.allows(sa("127.0.0.1:1"), &hdr(Some("10.20.20.5, 10.20.20.6"))));
+        // Any other peer is refused, even one with a LAN address: a proxy
+        // that moved to an unlisted address fails closed.
+        assert!(!p.allows(sa("10.20.20.5:1234"), &hdr(None)));
+        assert!(!p.allows(sa("10.20.20.5:1234"), &hdr(Some("10.20.20.6"))));
+        assert!(!p.allows(sa("203.0.113.9:1234"), &hdr(Some("10.20.20.5"))));
         // IPv4-mapped IPv6, as peer and as header.
-        assert!(p.allows(sa("[::ffff:10.20.20.5]:1"), &hdr(None)));
-        assert!(!p.allows(sa("[::ffff:10.20.20.1]:1"), &hdr(None)));
         assert!(p.allows(sa("[::ffff:127.0.0.1]:1"), &hdr(Some("::ffff:10.20.20.5"))));
         assert!(!p.allows(sa("[::ffff:127.0.0.1]:1"), &hdr(Some("::ffff:10.20.20.1"))));
         assert!(!p.allows(sa("[::ffff:127.0.0.1]:1"), &hdr(None)));
-        // IPv6.
-        assert!(p.allows(sa("[fd00::5]:1"), &hdr(None)));
+        assert!(!p.allows(sa("[::ffff:10.20.20.5]:1"), &hdr(None)));
     }
 
     #[test]

@@ -11,12 +11,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::authorize::{param, parse_params, same_origin_post};
+use crate::authorize::{credentials_fit, param, parse_params, same_origin_post};
 use crate::claims::TokenClaims;
 use crate::html::{self, escape, format_time};
 use crate::seal::Purpose;
 use crate::state::GrantKind;
-use crate::{random_id, Auth, LoginError, VaultCredentials};
+use crate::{random_id, Auth, LoginError, VaultCredentials, MAX_CREDENTIAL_LEN};
 
 pub(crate) async fn lan_guard(State(auth): State<Auth>, req: Request, next: Next) -> Response {
     let allowed = req
@@ -92,6 +92,15 @@ fn see_tokens() -> Response {
     resp
 }
 
+/// The list page with a notice that nothing was revoked, which is true: a
+/// revocation that can't be saved is undone in memory too.
+async fn save_failed(auth: &Auth) -> Response {
+    let notice = "<p class=\"error\">The grant list could not be saved, so nothing was revoked. \
+The tokens below still work. Check the server's disk and logs, then try again.</p>"
+        .to_string();
+    list_page(auth, Some(notice), StatusCode::INTERNAL_SERVER_ERROR).await
+}
+
 fn forbidden_form() -> Response {
     html::message(StatusCode::FORBIDDEN, "Forbidden", "This form was sent from another site or has expired.")
 }
@@ -104,7 +113,9 @@ pub(crate) async fn revoke(State(auth): State<Auth>, headers: HeaderMap, body: B
         return forbidden_form();
     }
     if let Some(id) = param(&p, "id") {
-        auth.delete_grant(id).await;
+        if auth.delete_grants(Some(id)).await.is_err() {
+            return save_failed(&auth).await;
+        }
         tracing::info!(grant_id = %id, "grant revoked");
     }
     see_tokens()
@@ -117,13 +128,8 @@ pub(crate) async fn revoke_all(State(auth): State<Auth>, headers: HeaderMap, bod
     if !same_origin_post(&auth, &headers) || !auth.check_csrf("revoke-all", param(&p, "csrf")) {
         return forbidden_form();
     }
-    let snap = {
-        let mut store = auth.inner.store.lock().await;
-        store.clear();
-        store.snapshot()
-    };
-    if let Err(e) = auth.persist(snap).await {
-        tracing::error!(error = %e, "saving the grant list after revoking all failed");
+    if auth.delete_grants(None).await.is_err() {
+        return save_failed(&auth).await;
     }
     tracing::info!("all grants revoked");
     see_tokens()
@@ -150,11 +156,18 @@ pub(crate) async fn mint(State(auth): State<Auth>, headers: HeaderMap, body: Byt
     if label.is_empty() || creds.username.is_empty() || creds.password.is_empty() {
         return error("Enter a label, username and password.", StatusCode::BAD_REQUEST).await;
     }
+    if !credentials_fit(&auth, &creds, None, None) {
+        let msg = format!("The username, password and passphrase must each be at most {MAX_CREDENTIAL_LEN} bytes.");
+        return error(&msg, StatusCode::BAD_REQUEST).await;
+    }
     match auth.verify_limited(&creds).await {
         Ok(()) => {}
         Err(LoginError::Rejected) => {
             tracing::info!("tokens page: vault refused the credentials");
             return error("The vault did not accept these credentials.", StatusCode::UNAUTHORIZED).await;
+        }
+        Err(LoginError::Busy) => {
+            return error("Another sign-in is being checked. Try again in a moment.", StatusCode::SERVICE_UNAVAILABLE).await;
         }
         Err(LoginError::Locked) => {
             return error("Too many failed attempts. Try again in a few minutes.", StatusCode::TOO_MANY_REQUESTS).await;
@@ -167,7 +180,7 @@ pub(crate) async fn mint(State(auth): State<Auth>, headers: HeaderMap, body: Byt
         Ok(g) => g,
         Err(e) => {
             tracing::error!(error = %e, "could not save a static grant");
-            return error("Could not save the token.", StatusCode::INTERNAL_SERVER_ERROR).await;
+            return error("The grant list could not be saved, so no token was created.", StatusCode::INTERNAL_SERVER_ERROR).await;
         }
     };
     let token = auth.seal_token(
@@ -182,6 +195,11 @@ pub(crate) async fn mint(State(auth): State<Auth>, headers: HeaderMap, body: Byt
             scope: None,
         },
     );
+    // credentials_fit checked the size before the grant was created.
+    let Ok(token) = token else {
+        let _ = auth.delete_grants(Some(&grant)).await;
+        return error("The token would be too large; no token was created.", StatusCode::BAD_REQUEST).await;
+    };
     tracing::info!(grant_id = %grant, "static token created");
     let notice = format!(
         "<p>Static token <strong>{}</strong> created. Copy it now; it is not shown again.</p>\

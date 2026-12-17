@@ -1,5 +1,5 @@
 //! `/authorize`: validates the request, asks for the vault credentials and
-//! redirects back to the client with a sealed authorization code.
+//! redirects back to the client with an opaque, single-use authorization code.
 
 use std::collections::HashMap;
 
@@ -11,10 +11,11 @@ use axum::{
 };
 use zeroize::Zeroizing;
 
-use crate::claims::{AuthRequest, CodeClaims};
+use crate::claims::AuthRequest;
+use crate::codes::PendingCode;
 use crate::html::{self, escape};
 use crate::seal::Purpose;
-use crate::{random_id, Auth, LoginError, VaultCredentials, AUTHREQ_TTL, CODE_TTL};
+use crate::{Auth, LoginError, VaultCredentials, AUTHREQ_TTL, CODE_TTL, MAX_CREDENTIAL_LEN, MAX_SCOPE_LEN, MAX_STATE_LEN};
 
 pub(crate) type Params = HashMap<String, Zeroizing<String>>;
 
@@ -114,6 +115,15 @@ pub(crate) async fn get(State(auth): State<Auth>, RawQuery(query): RawQuery) -> 
         );
     };
     let state = param(&p, "state");
+    if state.is_some_and(|s| s.len() > MAX_STATE_LEN) {
+        // Not echoed back: the client would get the oversized value again.
+        let msg = format!("state is longer than {MAX_STATE_LEN} bytes");
+        return redirect_error(&auth, redirect_uri, "invalid_request", &msg, None);
+    }
+    if param(&p, "scope").is_some_and(|s| s.len() > MAX_SCOPE_LEN) {
+        let msg = format!("scope is longer than {MAX_SCOPE_LEN} bytes");
+        return redirect_error(&auth, redirect_uri, "invalid_request", &msg, state);
+    }
     if param(&p, "response_type") != Some("code") {
         return redirect_error(&auth, redirect_uri, "unsupported_response_type", "response_type must be code", state);
     }
@@ -136,7 +146,11 @@ pub(crate) async fn get(State(auth): State<Auth>, RawQuery(query): RawQuery) -> 
         state: state.map(str::to_string),
         scope: param(&p, "scope").map(str::to_string),
     };
-    let sealed = auth.inner.sealer.seal(Purpose::AuthRequest, &req);
+    // Within the state and scope limits this always fits; checked anyway so
+    // a form is never shown that couldn't be submitted.
+    let Ok(sealed) = auth.inner.sealer.seal(Purpose::AuthRequest, &req) else {
+        return redirect_error(&auth, redirect_uri, "invalid_request", "request too large", None);
+    };
     consent_page(&auth, &req, &sealed, None, StatusCode::OK)
 }
 
@@ -151,6 +165,8 @@ fn consent_page(auth: &Auth, req: &AuthRequest, sealed: &str, error: Option<&str
         "<h1>Connect {client} to your vault</h1>\
 <p><strong>{client}</strong> is asking for access to your Obsidian vault. \
 After you approve, you are sent back to <strong>{host}</strong>.</p>\
+<p class=\"warning\"><strong>Approve only if you started this yourself in {client} a moment ago. \
+Anyone can send you a link to this page.</strong></p>\
 <p class=\"note\">Enter the vault's CouchDB login and its end-to-end encryption passphrase. \
 They are checked against the vault now and stored only inside the tokens {client} receives.</p>\
 {error}\
@@ -226,6 +242,10 @@ pub(crate) async fn post(State(auth): State<Auth>, headers: HeaderMap, body: Byt
     if creds.username.is_empty() || creds.password.is_empty() {
         return consent_page(&auth, &req, sealed, Some("Enter the username and password."), StatusCode::BAD_REQUEST);
     }
+    if !credentials_fit(&auth, &creds, Some(&req.client_id), req.scope.as_deref()) {
+        let msg = format!("The username, password and passphrase must each be at most {MAX_CREDENTIAL_LEN} bytes.");
+        return consent_page(&auth, &req, sealed, Some(&msg), StatusCode::BAD_REQUEST);
+    }
     match auth.verify_limited(&creds).await {
         Ok(()) => {}
         Err(LoginError::Rejected) => {
@@ -236,6 +256,15 @@ pub(crate) async fn post(State(auth): State<Auth>, headers: HeaderMap, body: Byt
                 sealed,
                 Some("The vault did not accept these credentials."),
                 StatusCode::UNAUTHORIZED,
+            );
+        }
+        Err(LoginError::Busy) => {
+            return consent_page(
+                &auth,
+                &req,
+                sealed,
+                Some("Another sign-in is being checked. Try again in a moment."),
+                StatusCode::SERVICE_UNAVAILABLE,
             );
         }
         Err(LoginError::Locked) => {
@@ -258,20 +287,35 @@ pub(crate) async fn post(State(auth): State<Auth>, headers: HeaderMap, body: Byt
         }
     }
     let now = auth.now();
-    let code = auth.inner.sealer.seal(
-        Purpose::Code,
-        &CodeClaims {
-            jti: random_id(),
-            iat: now,
-            exp: now + CODE_TTL,
-            creds,
-            client_id: req.client_id.clone(),
-            redirect_uri: req.redirect_uri.clone(),
-            challenge: req.challenge.clone(),
-            resource: req.resource.clone(),
-            scope: req.scope.clone(),
-        },
-    );
+    let pending = PendingCode {
+        exp: now + CODE_TTL,
+        creds,
+        client_id: req.client_id.clone(),
+        redirect_uri: req.redirect_uri.clone(),
+        challenge: req.challenge.clone(),
+        resource: req.resource.clone(),
+        scope: req.scope.clone(),
+    };
+    let Some(code) = auth.inner.codes.lock().await.issue(now, pending) else {
+        tracing::warn!("too many pending authorization codes");
+        return consent_page(
+            &auth,
+            &req,
+            sealed,
+            Some("Too many sign-ins are in progress. Wait a minute and try again."),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    };
     tracing::info!(client_id = %req.client_id, "issued an authorization code");
     redirect(&auth, &req.redirect_uri, &[("code", &code)], state)
+}
+
+/// Each credential within `MAX_CREDENTIAL_LEN`, and the tokens that will
+/// carry them within the sealed-size limit.
+pub(crate) fn credentials_fit(auth: &Auth, c: &VaultCredentials, client_id: Option<&str>, scope: Option<&str>) -> bool {
+    [Some(&c.username), Some(&c.password), c.passphrase.as_ref()]
+        .into_iter()
+        .flatten()
+        .all(|v| v.len() <= MAX_CREDENTIAL_LEN)
+        && auth.token_fits(c, client_id, scope)
 }

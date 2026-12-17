@@ -1,9 +1,12 @@
 //! A minimal OAuth 2.1 authorization server for a single-user MCP server, and
 //! the bearer check in front of the MCP endpoint.
 //!
-//! Tokens are sealed (XChaCha20-Poly1305 under the server key) and carry the
-//! vault credentials themselves, so the server stores no secrets. The state
-//! file lists live grants only; a token whose grant is gone is refused.
+//! Access, refresh and static tokens are sealed (XChaCha20-Poly1305 under the
+//! server key) and carry the vault credentials themselves, so nothing secret
+//! is written to disk. The running process does hold credentials in memory
+//! (pending authorization codes, requests in flight). Authorization codes are
+//! opaque random values kept in memory only. The state file lists live grants
+//! only; a token whose grant is gone is refused.
 //!
 //! Endpoints (see [`Auth::router`]):
 //! - `/.well-known/oauth-protected-resource[/<resource path>]` and
@@ -19,6 +22,7 @@
 mod authorize;
 mod bearer;
 mod claims;
+mod codes;
 mod html;
 mod lan;
 mod metadata;
@@ -30,7 +34,7 @@ mod tokens_page;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -55,13 +59,32 @@ use state::{Grant, RefreshState, Store};
 pub(crate) const CODE_TTL: u64 = 60;
 pub(crate) const ACCESS_TTL: u64 = 3600;
 pub(crate) const REFRESH_TTL: u64 = 90 * 86_400;
-pub(crate) const REFRESH_GRACE: u64 = 60;
-pub(crate) const AUTHREQ_TTL: u64 = 600;
+/// How long the refresh token a rotation replaced keeps working. It covers
+/// two refreshers racing and a client retrying a refresh whose answer it
+/// lost, so a late retry doesn't delete the grant and send the owner home to
+/// sign in again. The cost, accepted: within this window a copy of the
+/// replaced token gets a working successor too (the same refresh-token id
+/// the legitimate client got), and that reuse is not detected. A token
+/// older than the replaced one still revokes the grant.
+pub(crate) const PREVIOUS_REFRESH_WINDOW: u64 = 3600;
+/// Long enough to type the credentials; short, since anyone can send the
+/// owner a link to a consent page for a flow they started.
+pub(crate) const AUTHREQ_TTL: u64 = 180;
 pub(crate) const CSRF_TTL: u64 = 3600;
 pub(crate) const LAST_USED_GRANULARITY: u64 = 60;
 pub(crate) const RATE_WINDOW: u64 = 600;
 pub(crate) const RATE_MAX_FAILURES: usize = 5;
 pub(crate) const RATE_LOCKOUT: u64 = 600;
+/// How long a login waits for another one's verification before it is told
+/// to try again. Verifications run one at a time.
+pub(crate) const VERIFY_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Longest `state` accepted on /authorize.
+pub(crate) const MAX_STATE_LEN: usize = 512;
+/// Longest `scope` accepted on /authorize.
+pub(crate) const MAX_SCOPE_LEN: usize = 256;
+/// Longest username, password or passphrase accepted on the forms, in bytes.
+/// Keeps the tokens that carry them under the sealed-size limit.
+pub(crate) const MAX_CREDENTIAL_LEN: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -132,7 +155,10 @@ pub struct AuthConfig {
     /// Addresses refused even when inside `lan_allow` (the home gateway,
     /// which stands for traffic that came in through the public address).
     pub lan_deny: Vec<IpNet>,
-    /// Peers whose `X-Real-IP` header names the client.
+    /// Peers whose `X-Real-IP` header names the client. When this is not
+    /// empty, the server is taken to run behind a proxy and the LAN-only
+    /// pages refuse every other peer, however local its address. Empty means
+    /// clients connect directly and the socket peer is the client.
     pub trusted_proxies: Vec<IpNet>,
     /// Origins allowed to submit the LAN pages' forms (an `Origin` header
     /// outside this list is refused). Defaults to the issuer's origin.
@@ -220,9 +246,12 @@ pub(crate) struct Inner {
     pub verifier: Arc<dyn CredentialVerifier>,
     pub store: Mutex<Store>,
     pub writer: state::Writer,
-    /// Used authorization codes: code id -> (expiry, grant it produced).
-    pub used_codes: Mutex<HashMap<String, (u64, String)>>,
+    /// Pending and recently used authorization codes.
+    pub codes: Mutex<codes::Codes>,
     pub limiter: std::sync::Mutex<RateLimiter>,
+    /// Held across limit check, verification and recording the result, so
+    /// parallel attempts can't get past the limit together.
+    pub verify_slot: Mutex<()>,
     /// Added to the system clock; tests move time with it.
     pub clock_offset: AtomicU64,
 }
@@ -299,8 +328,9 @@ impl Auth {
                 verifier,
                 store: Mutex::new(store),
                 writer: state::Writer::new(&cfg.state_dir),
-                used_codes: Mutex::new(HashMap::new()),
+                codes: Mutex::new(codes::Codes::default()),
                 limiter: std::sync::Mutex::new(RateLimiter::default()),
+                verify_slot: Mutex::new(()),
                 clock_offset: AtomicU64::new(0),
             }),
         })
@@ -353,6 +383,7 @@ impl Auth {
         self.inner
             .sealer
             .seal(Purpose::Csrf, &CsrfClaims { form: form.into(), exp: self.now() + CSRF_TTL })
+            .expect("a CSRF payload is small")
     }
 
     pub(crate) fn check_csrf(&self, form: &str, token: Option<&str>) -> bool {
@@ -364,6 +395,9 @@ impl Auth {
 
     /// Runs the verifier under the failed-login limit.
     pub(crate) async fn verify_limited(&self, creds: &VaultCredentials) -> Result<(), LoginError> {
+        let Ok(_slot) = tokio::time::timeout(VERIFY_QUEUE_WAIT, self.inner.verify_slot.lock()).await else {
+            return Err(LoginError::Busy);
+        };
         if self.inner.limiter.lock().unwrap().locked(self.now()) {
             return Err(LoginError::Locked);
         }
@@ -377,8 +411,36 @@ impl Auth {
         }
     }
 
-    pub(crate) fn seal_token(&self, purpose: Purpose, claims: &TokenClaims) -> String {
+    pub(crate) fn seal_token(&self, purpose: Purpose, claims: &TokenClaims) -> Result<String, seal::TooLarge> {
         self.inner.sealer.seal(purpose, claims)
+    }
+
+    /// Whether tokens carrying these credentials stay under the sealed-size
+    /// limit. Checked before a code or grant is created, so the failure is
+    /// an input error on the form rather than a broken exchange later.
+    pub(crate) fn token_fits(&self, creds: &VaultCredentials, client_id: Option<&str>, scope: Option<&str>) -> bool {
+        let probe = TokenClaims {
+            jti: random_id(),
+            gid: random_id(),
+            iat: u64::MAX,
+            exp: Some(u64::MAX),
+            creds: creds.clone(),
+            client_id: client_id.map(Into::into),
+            scope: scope.map(Into::into),
+        };
+        self.seal_token(Purpose::Refresh, &probe).is_ok()
+    }
+
+    /// Ends a grant: every token belonging to it stops working, and the
+    /// client gets a 401 and has to sign in again. Returns whether the change
+    /// was saved; when it wasn't, the grant is kept, in memory as in the file.
+    /// An unknown id counts as success.
+    pub async fn revoke_grant(&self, grant_id: &str) -> bool {
+        let ok = self.delete_grants(Some(grant_id)).await.is_ok();
+        if ok {
+            tracing::info!(grant_id = %grant_id, "grant revoked by the server");
+        }
+        ok
     }
 
     /// Writes a snapshot of the grant list. Call without holding the store
@@ -406,29 +468,56 @@ impl Auth {
             store.snapshot()
         };
         if let Err(e) = self.persist(snap).await {
-            self.inner.store.lock().await.remove(&id);
+            self.inner.store.lock().await.take(&id);
             self.persist_current().await;
             return Err(e);
         }
         Ok(id)
     }
 
-    /// Deletes a grant; every token belonging to it stops working.
-    pub(crate) async fn delete_grant(&self, id: &str) {
+    /// Deletes a grant after token misuse. It stays gone from memory even
+    /// when the file can't be saved: refusing a possibly stolen token now
+    /// matters more than the file agreeing.
+    pub(crate) async fn revoke_fail_closed(&self, id: &str) {
         let snap = {
             let mut store = self.inner.store.lock().await;
-            if !store.remove(id) {
+            if store.take(id).is_none() {
                 return;
             }
             store.snapshot()
         };
         if let Err(e) = self.persist(snap).await {
-            tracing::error!(error = %e, "saving the grant list after a revocation failed");
+            tracing::error!(error = %e, grant_id = %id, "grant revoked in memory, but the grant list could not be saved");
         }
+    }
+
+    /// Deletes grants (all of them for `None`); every token belonging to them
+    /// stops working. When the file can't be saved, the grants are put back,
+    /// so memory matches the file, and the error is returned.
+    pub(crate) async fn delete_grants(&self, id: Option<&str>) -> Result<(), Error> {
+        let (removed, snap) = {
+            let mut store = self.inner.store.lock().await;
+            let removed = match id {
+                Some(id) => store.take(id).into_iter().collect(),
+                None => store.take_all(),
+            };
+            if removed.is_empty() {
+                return Ok(());
+            }
+            (removed, store.snapshot())
+        };
+        if let Err(e) = self.persist(snap).await {
+            tracing::error!(error = %e, "saving the grant list after a revocation failed; revocation undone");
+            self.inner.store.lock().await.restore(removed);
+            self.persist_current().await;
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
 pub(crate) enum LoginError {
+    Busy,
     Locked,
     Rejected,
     Unavailable,

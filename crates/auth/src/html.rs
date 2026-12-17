@@ -17,6 +17,7 @@ label{display:block;margin:.8rem 0 .2rem;font-weight:600}\
 input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem;border:1px solid #bbb;border-radius:.3rem}\
 button{font-size:1rem;padding:.6rem 1rem;margin:1rem .5rem 0 0;border-radius:.3rem;border:1px solid #888;background:#fff}\
 button.primary{background:#3b5bdb;color:#fff;border-color:#3b5bdb}\
+.warning{background:#fff3bf;border:1px solid #f08c00;padding:.6rem;border-radius:.3rem}\
 .error{background:#ffe3e3;border:1px solid #e03131;padding:.6rem;border-radius:.3rem}\
 .note{color:#555;font-size:.9rem}\
 .token{word-break:break-all;font-family:ui-monospace,monospace;background:#fff;border:1px solid #bbb;padding:.6rem;border-radius:.3rem}\
@@ -78,7 +79,11 @@ frame-ancestors 'none'; base-uri 'none'",
 pub(crate) fn set_page_headers(h: &mut axum::http::HeaderMap) {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // Not no-referrer: with that policy browsers send `Origin: null` on the
+    // pages' own form posts, which the origin check must refuse. same-origin
+    // still sends no Referer anywhere else, so the consent page's query
+    // (state, PKCE challenge) never reaches the client's callback.
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
 }
 
