@@ -155,6 +155,12 @@ impl Mirror {
         self.waiting.contains_key(key)
     }
 
+    /// Every note held, shown or waiting behind another spelling of its
+    /// path.
+    pub fn all_notes(&self) -> impl Iterator<Item = &Arc<Note>> {
+        self.notes.values().chain(self.waiting.values().flatten())
+    }
+
     /// Takes document `id`'s note out of the mirror, shown or waiting; a
     /// note waiting behind a removed one is shown in its place.
     fn detach(&mut self, id: &str) -> bool {
@@ -277,8 +283,12 @@ mod tests {
             id: id.into(),
             rev: rev.map(str::to_owned),
             path: path.into(),
+            ctime: 1,
             mtime: 1,
             legacy_shape: false,
+            shape: livesync_core::NoteShape::LiveSync,
+            size: content.map_or(0, |c| c.len() as i64),
+            conflicts: Vec::new(),
             deleted: content.is_none(),
             content: content.map(str::to_owned),
         }

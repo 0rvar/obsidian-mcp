@@ -2,8 +2,10 @@
 //!
 //! Implements compatibility with obsidian-livesync's hash algorithms:
 //! - xxhash64 (default, recommended)
-//! - xxhash32 (deprecated but still used)
+//! - xxhash32 (deprecated but still used; also LiveSync's fallback for any
+//!   name it does not know)
 //! - sha1
+//! - mixed-purejs (octagonal-wheels `fallbackMixedHashEach`)
 //! - legacy (xxhash32 raw with XOR)
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -25,17 +27,21 @@ pub enum HashAlgorithm {
     XXHash64,
     /// SHA-1 with Base64 encoding
     Sha1,
+    /// octagonal-wheels' pure-JS `fallbackMixedHashEach` (`mixed-purejs`)
+    MixedPureJs,
 }
 
 impl HashAlgorithm {
-    /// Parse algorithm from string (as used in LiveSync settings).
+    /// Parse algorithm from string (as used in LiveSync settings). Like
+    /// LiveSync's `HashManager`, a name it has no manager for (`xxhash32`
+    /// among them) gets its fallback, xxhash32 over the string.
     pub fn from_str(s: &str) -> Self {
         match s {
             "" => HashAlgorithm::Legacy,
-            "xxhash32" => HashAlgorithm::XXHash32,
             "xxhash64" => HashAlgorithm::XXHash64,
             "sha1" => HashAlgorithm::Sha1,
-            _ => HashAlgorithm::XXHash64,
+            "mixed-purejs" => HashAlgorithm::MixedPureJs,
+            _ => HashAlgorithm::XXHash32,
         }
     }
 
@@ -46,36 +52,69 @@ impl HashAlgorithm {
             HashAlgorithm::XXHash32 => "xxhash32",
             HashAlgorithm::XXHash64 => "xxhash64",
             HashAlgorithm::Sha1 => "sha1",
+            HashAlgorithm::MixedPureJs => "mixed-purejs",
         }
     }
 }
 
-/// The part of the passphrase LiveSync mixes into chunk IDs: the first
-/// `~~((length / 4) * 3)` characters, counted in UTF-16 code units as
-/// JavaScript strings are (livesync-commonlib `HashManagerCore.ts`
-/// `applyOptions`: `passphrase.substring(0, usingLetters)`). A cut through
-/// a surrogate pair leaves half of it, which becomes U+FFFD when encoded.
-pub fn passphrase_prefix(passphrase: &str) -> String {
+/// Derive the hashed passphrase LiveSync mixes into chunk IDs
+/// (livesync-commonlib `HashManagerCore.ts` `applyOptions`):
+/// `fallbackMixedHashEach(SALT_OF_ID + prefix)` for the string and
+/// `mixedHash(SALT_OF_ID + prefix, SEED_MURMURHASH)[0]` for the 32-bit
+/// value, both from octagonal-wheels `hash/purejs`. They read the string
+/// as UTF-16 code units, so a surrogate half left by the prefix cut is
+/// hashed as it is.
+pub fn derive_hashed_passphrase(passphrase: &str) -> (String, u32) {
     let units: Vec<u16> = passphrase.encode_utf16().collect();
     let using = units.len() * 3 / 4;
-    String::from_utf16_lossy(&units[..using])
+    let mut for_hash: Vec<u16> = SALT_OF_ID.encode_utf16().collect();
+    for_hash.extend_from_slice(&units[..using]);
+    let hashed_passphrase = fallback_mixed_hash_each(&for_hash);
+    let hashed_passphrase_32 = mixed_hash(&for_hash, SEED_MURMURHASH, EPOCH_FNV1A).0;
+    (hashed_passphrase, hashed_passphrase_32)
 }
 
-/// Derive hashed passphrase for chunk ID computation.
-///
-/// Uses xxhash64 for the string hash and xxhash32 for the 32-bit hash.
-/// Returns (hashed_passphrase, hashed_passphrase_32).
-pub fn derive_hashed_passphrase(passphrase: &str) -> (String, u32) {
-    let passphrase_for_hash = format!("{}{}", SALT_OF_ID, passphrase_prefix(passphrase));
+const EPOCH_FNV1A: u32 = 2_166_136_261;
 
-    // Use xxhash64 for the string representation
-    let hash64 = xxh64::xxh64(passphrase_for_hash.as_bytes(), 0);
-    let hashed_passphrase = to_base36_u64(hash64);
+/// JavaScript's ToInt32 of an integral number, as the bit pattern.
+fn js_to_u32(x: f64) -> u32 {
+    x.rem_euclid(4_294_967_296.0) as u32
+}
 
-    // Use xxhash32 for the 32-bit hash
-    let hashed_passphrase_32 = xxh32::xxh32(passphrase_for_hash.as_bytes(), SEED_MURMURHASH);
+/// octagonal-wheels `mixedHash`: a MurmurHash3-like hash and an FNV-1a
+/// hash over UTF-16 code units, returning `[murmur >>> 0, fnv]`. One step
+/// multiplies a 32-bit value by a 32-bit constant in floating point, which
+/// rounds above 2^53; that rounding is reproduced.
+fn mixed_hash(units: &[u16], seed: u32, fnv: u32) -> (u32, u32) {
+    const C1: f64 = 0xcc9e_2d51u32 as f64;
+    const C2: f64 = 0x1b87_3593u32 as f64;
+    let mut h1 = seed;
+    let mut fnv = fnv;
+    for &unit in units {
+        fnv ^= u32::from(unit);
+        fnv = fnv.wrapping_mul(0x0100_0193);
+        let k1 = js_to_u32(f64::from(unit) * C1).rotate_left(15);
+        let k1 = js_to_u32(f64::from(k1 as i32) * C2);
+        h1 ^= k1;
+        h1 = h1.rotate_left(13);
+        h1 = h1.wrapping_mul(5).wrapping_add(0xe654_6b64);
+    }
+    h1 ^= units.len() as u32;
+    h1 ^= h1 >> 16;
+    h1 = h1.wrapping_mul(0x85eb_ca6b);
+    h1 ^= h1 >> 13;
+    h1 = h1.wrapping_mul(0xc2b2_ae35);
+    h1 ^= h1 >> 16;
+    (h1, fnv)
+}
 
-    (hashed_passphrase, hashed_passphrase_32)
+/// octagonal-wheels `fallbackMixedHashEach`: `mixedHash` over the length
+/// (in UTF-16 units) followed by the string, both results in base 36.
+fn fallback_mixed_hash_each(units: &[u16]) -> String {
+    let mut input: Vec<u16> = units.len().to_string().encode_utf16().collect();
+    input.extend_from_slice(units);
+    let (m, f) = mixed_hash(&input, 1, EPOCH_FNV1A);
+    format!("{}{}", to_base36(m), to_base36(f))
 }
 
 /// Convert u32 to base36 string.
@@ -158,7 +197,8 @@ impl HashManager {
 
     /// Compute just the hash portion (without prefix).
     fn compute_hash(&self, content: &str) -> String {
-        let len = content.len();
+        // JavaScript's `piece.length`: UTF-16 code units.
+        let len = content.encode_utf16().count();
 
         match self.algorithm {
             HashAlgorithm::XXHash64 => {
@@ -189,14 +229,28 @@ impl HashManager {
                 hasher.update(input.as_bytes());
                 BASE64.encode(hasher.finalize())
             }
+            // `(h32Raw(utf8) ^ hashedPassphrase32 ^ piece.length).toString(36)`:
+            // JavaScript's `^` gives a signed 32-bit number, so half the IDs
+            // start with a minus sign.
             HashAlgorithm::Legacy => {
                 let raw_hash = xxh32::xxh32(content.as_bytes(), 0);
-                let hash = if let Some(hp32) = self.hashed_passphrase_32 {
-                    raw_hash ^ hp32 ^ (len as u32)
+                let hash = raw_hash ^ self.hashed_passphrase_32.unwrap_or(0) ^ (len as u32);
+                let signed = hash as i32;
+                if signed < 0 {
+                    format!("-{}", to_base36(signed.unsigned_abs()))
                 } else {
-                    raw_hash ^ (len as u32)
+                    to_base36(hash)
+                }
+            }
+            // fallbackMixedHashEach(`${piece}${hashedPassphrase}${piece.length}`),
+            // or with `-` in place of the passphrase without encryption
+            // (`PureJSHashManager.ts`).
+            HashAlgorithm::MixedPureJs => {
+                let input = match &self.hashed_passphrase {
+                    Some(hp) => format!("{content}{hp}{len}"),
+                    None => format!("{content}-{len}"),
                 };
-                to_base36(hash)
+                fallback_mixed_hash_each(&input.encode_utf16().collect::<Vec<u16>>())
             }
         }
     }
@@ -205,26 +259,6 @@ impl HashManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn passphrase_prefix_counts_utf16_units_like_javascript() {
-        // Expected values from `p.substring(0, ~~((p.length / 4) * 3))` in JS.
-        for (passphrase, prefix) in [
-            ("ééé", "éé"),
-            ("abä", "ab"),
-            ("pässwörd", "pässwö"),
-            ("日本語のパス", "日本語の"),
-            ("a😀bcdefg", "a😀bcd"),
-            ("correct horse", "correct h"),
-            ("abcdefg", "abcde"),
-            ("😀😀", "😀\u{fffd}"),
-            ("", ""),
-        ] {
-            assert_eq!(passphrase_prefix(passphrase), prefix, "{passphrase}");
-        }
-        // Never panics on a multi-byte character.
-        let _ = derive_hashed_passphrase("ééé");
-    }
 
     #[test]
     fn test_to_base36() {
@@ -290,7 +324,13 @@ mod tests {
         assert_eq!(HashAlgorithm::from_str("xxhash32"), HashAlgorithm::XXHash32);
         assert_eq!(HashAlgorithm::from_str("xxhash64"), HashAlgorithm::XXHash64);
         assert_eq!(HashAlgorithm::from_str("sha1"), HashAlgorithm::Sha1);
-        assert_eq!(HashAlgorithm::from_str("unknown"), HashAlgorithm::XXHash64);
+        assert_eq!(
+            HashAlgorithm::from_str("mixed-purejs"),
+            HashAlgorithm::MixedPureJs
+        );
+        // LiveSync's fallback manager for a name it does not know hashes
+        // with xxhash32.
+        assert_eq!(HashAlgorithm::from_str("unknown"), HashAlgorithm::XXHash32);
     }
 
     #[test]

@@ -23,7 +23,7 @@
 use async_trait::async_trait;
 use livesync_core::{
     content_hash, ChangesPage, LiveSyncClient, LiveSyncCrypto, LiveSyncError, LiveSyncSettings,
-    RemoteSettings, SyncBackend, TweakValues, WriteCondition,
+    NoteTimes, RemoteSettings, SyncBackend, TweakValues, WriteCondition,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -73,6 +73,9 @@ impl SyncBackend for Backend {
     }
     async fn list_note_documents(&self) -> Result<Vec<Value>, Error> {
         unreachable!()
+    }
+    async fn get_document_with_conflicts(&self, id: &str) -> Result<Value, Error> {
+        self.get_document(id).await
     }
     async fn get_document(&self, id: &str) -> Result<Value, Error> {
         let mut hidden = self.1.lock().unwrap();
@@ -181,8 +184,24 @@ async fn an_encrypted_markdown_note_is_written_as_livesync_writes_it() {
     let docs = backend.0.lock().unwrap().0.clone();
     let id = client.doc_id("Notes/a.md");
     assert!(id.starts_with("f:"));
-    let note = &docs[&id];
+    let meta = assert_livesync_shape(&docs, &id, "Notes/a.md", &content);
+    assert!(meta["mtime"].as_i64().unwrap() > 0);
+    assert!(meta["ctime"].as_i64().unwrap() > 0);
+    assert!(meta["children"].as_array().unwrap().len() > 1);
+    // Nothing else was written.
+    assert_eq!(docs.len(), 1 + note_children(&docs, &id).len());
+}
 
+/// Asserts that note `id` in `docs` has the shape LiveSync writes for the
+/// markdown note `path` holding `content`, with every chunk it names, and
+/// returns its decrypted metadata.
+fn assert_livesync_shape(
+    docs: &HashMap<String, Value>,
+    id: &str,
+    path: &str,
+    content: &str,
+) -> Value {
+    let note = &docs[id];
     assert_eq!(
         keys(note),
         BTreeSet::from([
@@ -201,17 +220,14 @@ async fn an_encrypted_markdown_note_is_written_as_livesync_writes_it() {
         keys(&meta),
         BTreeSet::from(["children", "ctime", "mtime", "path", "size"])
     );
-    assert_eq!(meta["path"], "Notes/a.md");
+    assert_eq!(meta["path"], path);
     assert_eq!(meta["size"], content.len());
-    assert!(meta["mtime"].as_i64().unwrap() > 0);
-    assert!(meta["ctime"].as_i64().unwrap() > 0);
     let children: Vec<&str> = meta["children"]
         .as_array()
         .unwrap()
         .iter()
         .map(|c| c.as_str().unwrap())
         .collect();
-    assert!(children.len() > 1);
 
     let mut joined = String::new();
     for child in children {
@@ -229,8 +245,7 @@ async fn an_encrypted_markdown_note_is_written_as_livesync_writes_it() {
         joined.push_str(&crypto().decrypt(data).unwrap());
     }
     assert_eq!(joined, content);
-    // Nothing else was written.
-    assert_eq!(docs.len(), 1 + note_children(&docs, &id).len());
+    meta
 }
 
 fn note_children(docs: &HashMap<String, Value>, id: &str) -> BTreeSet<String> {
@@ -707,4 +722,233 @@ async fn the_salt_and_lock_are_checked_right_before_the_note_is_written() {
         .unwrap()
         .0
         .contains_key(&client.doc_id("c.md")));
+}
+
+/// A shape repair rewrites an old-shape note in LiveSync's shape with the
+/// same text and the same creation and modification times, on top of the
+/// revision it was read at.
+#[tokio::test]
+async fn a_shape_repair_keeps_text_and_times() {
+    let (client, backend) = encrypted();
+    let text = "written by the old writer\n";
+    legacy_note(&client, &backend, "Old.md", text);
+    let id = client.doc_id("Old.md");
+    let rev = client
+        .rewrite_note_at(
+            &id,
+            "Old.md",
+            text,
+            "1-legacy",
+            NoteTimes {
+                ctime: 500,
+                mtime: 1000,
+            },
+        )
+        .await
+        .unwrap();
+    let docs = backend.0.lock().unwrap().0.clone();
+    // This backend does not report the new revision.
+    assert_eq!(rev, None);
+    assert_ne!(docs[&id]["_rev"], "1-legacy");
+    let meta = assert_livesync_shape(&docs, &id, "Old.md", text);
+    assert_eq!(meta["ctime"], 500);
+    assert_eq!(meta["mtime"], 1000);
+    let decoded = client
+        .decode_note_documents(&[docs[&id].clone()], &|_| true)
+        .await
+        .unwrap()
+        .remove(0)
+        .unwrap()
+        .unwrap();
+    assert!(!decoded.legacy_shape);
+    assert_eq!((decoded.ctime, decoded.mtime), (500, 1000));
+}
+
+/// A shape repair is written only over the revision it was read at.
+#[tokio::test]
+async fn a_shape_repair_of_another_revision_is_refused() {
+    let (client, backend) = encrypted();
+    legacy_note(&client, &backend, "Old.md", "old\n");
+    let id = client.doc_id("Old.md");
+    let before = backend.0.lock().unwrap().0[&id].clone();
+    let result = client
+        .rewrite_note_at(
+            &id,
+            "Old.md",
+            "old\n",
+            "1-other",
+            NoteTimes {
+                ctime: 500,
+                mtime: 1000,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(livesync_core::WriteFailure {
+                error: LiveSyncError::PreconditionFailed(_),
+                note_sent: false
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(backend.0.lock().unwrap().0[&id], before);
+    let missing = client
+        .rewrite_note_at(
+            &client.doc_id("None.md"),
+            "None.md",
+            "x",
+            "1-legacy",
+            NoteTimes { ctime: 1, mtime: 1 },
+        )
+        .await;
+    assert!(
+        matches!(
+            missing,
+            Err(livesync_core::WriteFailure {
+                error: LiveSyncError::PreconditionFailed(_),
+                note_sent: false
+            })
+        ),
+        "{missing:?}"
+    );
+}
+
+/// A change to the encryption or path-obfuscation settings while a write
+/// is under way stops it before the note document: the note would be
+/// stored in a form the vault no longer uses. LiveSync marks both as
+/// needing a rebuild (`tweak.definition.ts`, `reconstruction: "required"`),
+/// which may keep the salt.
+#[tokio::test]
+async fn a_change_to_encryption_settings_stops_the_write() {
+    for change in [
+        |t: &mut TweakValues| t.use_path_obfuscation = Some(false),
+        |t: &mut TweakValues| t.encrypt = Some(false),
+    ] {
+        let (client, backend) = opened(TweakValues::default());
+        let mut settings = remote(SALT, TweakValues::default(), false);
+        change(&mut settings.tweak_values);
+        *backend.2.lock().unwrap() = Some(settings);
+        assert!(matches!(
+            client.put_note("a.md", "text\n").await,
+            Err(LiveSyncError::WritesBlocked(_))
+        ));
+        assert!(!backend
+            .0
+            .lock()
+            .unwrap()
+            .0
+            .contains_key(&client.doc_id("a.md")));
+    }
+}
+
+/// LiveSync inflates a piece that starts with its compression marker, so a
+/// text with the marker where a chunk begins is refused before anything is
+/// stored.
+#[tokio::test]
+async fn text_with_the_compression_marker_at_a_chunk_start_is_refused() {
+    let (client, backend) = opened(TweakValues::default());
+    let before = backend.0.lock().unwrap().0.len();
+    assert!(matches!(
+        client.put_note("m.md", "\u{e}LZ\u{1d}q6hAAAA=").await,
+        Err(LiveSyncError::Unrepresentable(_))
+    ));
+    assert_eq!(backend.0.lock().unwrap().0.len(), before);
+    client
+        .put_note("n.md", "text with \u{e}LZ\u{1d} inside\n")
+        .await
+        .unwrap();
+}
+
+/// Chunk IDs match LiveSync's, so a write can meet a chunk the plugin
+/// stored for the same text. It is read the way the reader reads chunks:
+/// one that decodes to the same text is reused, as the plugin does; one
+/// that decodes to other text, or that the reader cannot decode, is a
+/// collision and nothing of the note is written. The reader decodes V2
+/// (HKDF, `%=`) data, compressed or not; it cannot decrypt the formats
+/// before HKDF (`%` without `=`) or V1 (`[…]`), so those are collisions.
+#[tokio::test]
+async fn an_existing_chunk_is_reused_only_when_it_decodes_to_the_same_text() {
+    use base64::Engine;
+    let text = "hello compressed\n";
+    let deflated = base64::engine::general_purpose::STANDARD
+        .encode(miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 6));
+    let cases: Vec<(&str, String, bool)> = vec![
+        ("V2", crypto().encrypt(text).unwrap(), true),
+        (
+            "V2 compressed",
+            crypto()
+                .encrypt(&format!("\u{e}LZ\u{1d}{deflated}"))
+                .unwrap(),
+            true,
+        ),
+        ("V2 other text", crypto().encrypt("other\n").unwrap(), false),
+        (
+            "before HKDF",
+            format!("%{}", &crypto().encrypt(text).unwrap()[2..]),
+            false,
+        ),
+        (
+            "V1",
+            "[\"aGVsbG8=\",\"aXY=\",\"c2FsdA==\"]".to_string(),
+            false,
+        ),
+    ];
+    for (scheme, data, reused) in cases {
+        let (client, backend) = encrypted();
+        client.put_note("a.md", text).await.unwrap();
+        let chunk = first_chunk(&client, &backend, "a.md");
+        backend.0.lock().unwrap().0.get_mut(&chunk).unwrap()["data"] = data.clone().into();
+        let result = client.put_note("b.md", text).await;
+        let stored = backend.0.lock().unwrap().0[&chunk]["data"].clone();
+        assert_eq!(stored, data, "{scheme}: the existing chunk was rewritten");
+        if reused {
+            assert!(result.is_ok(), "{scheme}: {result:?}");
+            assert_eq!(first_chunk(&client, &backend, "b.md"), chunk, "{scheme}");
+            assert_eq!(client.get_note("b.md").await.unwrap(), text, "{scheme}");
+        } else {
+            assert!(
+                matches!(result, Err(LiveSyncError::ChunkCollision(_))),
+                "{scheme}: {result:?}"
+            );
+            assert!(
+                !backend
+                    .0
+                    .lock()
+                    .unwrap()
+                    .0
+                    .contains_key(&client.doc_id("b.md")),
+                "{scheme}"
+            );
+        }
+    }
+}
+
+/// The check right before the note document also stops a write when the
+/// vault stops publishing its encryption setting (it would then open
+/// read-only) or moves to another LiveSync protocol version (it would not
+/// open at all).
+#[tokio::test]
+async fn a_vanished_encrypt_setting_or_new_protocol_stops_the_write() {
+    let changes: [fn(&mut RemoteSettings); 2] = [
+        |s| s.tweak_values.encrypt = None,
+        |s| s.protocol_version = Some(3),
+    ];
+    for change in changes {
+        let (client, backend) = opened(TweakValues::default());
+        let mut settings = remote(SALT, TweakValues::default(), false);
+        change(&mut settings);
+        *backend.2.lock().unwrap() = Some(settings);
+        assert!(matches!(
+            client.put_note("a.md", "text\n").await,
+            Err(LiveSyncError::WritesBlocked(_))
+        ));
+        assert!(!backend
+            .0
+            .lock()
+            .unwrap()
+            .0
+            .contains_key(&client.doc_id("a.md")));
+    }
 }

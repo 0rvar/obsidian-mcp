@@ -1,6 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tracing::{debug, trace, warn};
 
@@ -13,7 +14,7 @@ use crate::frontmatter::{get_description, has_complete_frontmatter};
 use crate::hash::HashManager;
 use crate::types::{
     DecryptedMeta, LiveSyncChunk, LiveSyncNote, LiveSyncSettings, NoteDocument, NoteListing,
-    RemoteSettings,
+    NoteShape, RemoteSettings,
 };
 
 /// Obfuscated path prefix
@@ -31,6 +32,17 @@ pub enum WriteCondition<'a> {
     /// No live note exists; a soft-deleted one is written over (undeleted).
     MissingOrDeleted,
     ContentHash(&'a str),
+    /// The live note is at exactly this revision and stored under the
+    /// given path. Used to rewrite a note without changing its text.
+    Revision(&'a str),
+}
+
+/// Creation and modification times, in milliseconds since the epoch, to
+/// store with a note instead of the ones a write would set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteTimes {
+    pub ctime: i64,
+    pub mtime: i64,
 }
 
 /// SHA-256 of the complete UTF-8 note content.
@@ -52,18 +64,44 @@ pub struct LiveSyncClient<B: SyncBackend> {
     /// its settings. Every write reads the settings again right before the
     /// note document and stops if the salt changed or writing is blocked.
     opened_salt: Option<String>,
+    /// The `encrypt` setting the vault published when this client opened it.
+    opened_encrypt: Option<bool>,
     /// Why the settings this client was opened with forbid writing.
     write_block: Option<String>,
+}
+
+/// Why [`LiveSyncClient::rewrite_note_at`] failed, and whether the note
+/// document had been sent when it did.
+#[derive(Debug)]
+pub struct WriteFailure {
+    pub error: LiveSyncError,
+    /// The write of the note document was under way: unless the backend
+    /// says it was refused, it may have been stored. `false` means the
+    /// failure came before it and the note is as it was.
+    pub note_sent: bool,
 }
 
 /// How a note's stored pieces hold its text once decrypted.
 #[derive(Clone, Copy)]
 enum PieceEncoding {
-    /// The text itself (`plain`, and `newnote` from this crate's earlier
-    /// writer).
+    /// The text itself (`plain`), compressed if marked so.
     Text,
-    /// Base64 of the file's bytes (`newnote`, LiveSync's binary type).
+    /// Base64 of the file's bytes (`newnote`, LiveSync's binary type),
+    /// compressed if marked so.
     Base64,
+    /// The text itself, never compressed: this crate's earlier writer
+    /// under E2EE, which stored each piece as it was, so a piece that
+    /// starts with LiveSync's compression marker is literal text.
+    LiteralText,
+    /// Base64 of the text, never compressed: the earlier writer without
+    /// E2EE.
+    LiteralBase64,
+}
+
+impl PieceEncoding {
+    fn compressed(self) -> bool {
+        matches!(self, PieceEncoding::Text | PieceEncoding::Base64)
+    }
 }
 
 /// LiveSync's marker for compressed data (`pouchdb/compress.ts`
@@ -80,12 +118,20 @@ const MAX_INFLATED_BYTES: usize = 64 << 20;
 /// - file names are case-sensitive, or document IDs are derived with a
 ///   separate key (`idDerivationVersion` other than 0), either of which
 ///   gives a note a different ID than this crate derives;
+/// - a LiveSync protocol version other than 2 (opening refuses one too);
 /// - a path normalisation newer than version 1;
-/// - an encrypted vault using an E2EE algorithm other than V2.
+/// - an encrypted vault using an E2EE algorithm other than V2;
+/// - encryption or path obfuscation switched to something other than what
+///   this client writes (encrypted with obfuscated paths, or neither).
 pub fn write_block(settings: &RemoteSettings, encrypted: bool) -> Option<String> {
     let tweaks = &settings.tweak_values;
     let reason = if settings.locked {
         "a LiveSync device is rebuilding the database (it is locked)"
+    } else if settings
+        .protocol_version
+        .is_some_and(|version| version != 2)
+    {
+        "the vault uses a LiveSync protocol version other than 2"
     } else if tweaks.handle_filename_case_sensitive == Some(true) {
         "the vault treats file names as case-sensitive"
     } else if tweaks.id_derivation_version.is_some_and(|v| v != 0) {
@@ -94,6 +140,10 @@ pub fn write_block(settings: &RemoteSettings, encrypted: bool) -> Option<String>
         "the vault uses an unknown path normalisation"
     } else if encrypted && tweaks.e2ee_algorithm.as_deref().is_some_and(|a| a != "v2") {
         "the vault uses an end-to-end encryption format other than V2"
+    } else if tweaks.encrypt.is_some_and(|e| e != encrypted)
+        || tweaks.use_path_obfuscation.is_some_and(|o| o != encrypted)
+    {
+        "the vault's encryption or path obfuscation setting changed"
     } else {
         return None;
     };
@@ -201,6 +251,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             hash_manager,
             settings,
             opened_salt: Some(remote_settings.pbkdf2salt.clone()),
+            opened_encrypt: remote_settings.tweak_values.encrypt,
             write_block: write_block(remote_settings, encrypted),
         })
     }
@@ -237,6 +288,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             hash_manager,
             settings,
             opened_salt: None,
+            opened_encrypt: None,
             write_block: None,
         })
     }
@@ -271,10 +323,12 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         struct Pending {
             note: LiveSyncNote,
             path: String,
+            ctime: i64,
             mtime: i64,
+            size: i64,
+            conflicts: Vec<String>,
             children: Vec<String>,
             decode: bool,
-            legacy_shape: bool,
         }
         let mut pending = Vec::with_capacity(docs.len());
         let mut wanted: Vec<String> = Vec::new();
@@ -287,25 +341,39 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 pending.push(Ok(None));
                 continue;
             }
-            let legacy_shape = is_legacy_shape(doc);
-            let parsed = serde_json::from_value::<LiveSyncNote>(doc.clone())
-                .map_err(LiveSyncError::from)
-                .and_then(|note| {
-                    let (path, mtime, children) = if note.is_path_obfuscated() {
-                        let meta = self.decrypt_path_meta(&note.path)?;
-                        (meta.path, meta.mtime, meta.children)
-                    } else {
-                        (note.path.clone(), note.mtime, note.children.clone())
-                    };
-                    Ok(Pending {
-                        legacy_shape,
-                        decode: !note.deleted && want(&path),
-                        note,
-                        path,
-                        mtime,
-                        children,
-                    })
-                });
+            let conflicts: Vec<String> = doc
+                .get("_conflicts")
+                .and_then(|c| c.as_array())
+                .map(|c| {
+                    c.iter()
+                        .filter_map(|r| r.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let parsed = self.parse_note(doc).and_then(|note| {
+                let (path, ctime, mtime, size, children) = if note.is_path_obfuscated() {
+                    let meta = self.decrypt_path_meta(&note.path)?;
+                    (meta.path, meta.ctime, meta.mtime, meta.size, meta.children)
+                } else {
+                    (
+                        note.path.clone(),
+                        note.ctime,
+                        note.mtime,
+                        note.size,
+                        note.children.clone(),
+                    )
+                };
+                Ok(Pending {
+                    decode: !note.deleted && want(&path),
+                    conflicts,
+                    size,
+                    note,
+                    path,
+                    ctime,
+                    mtime,
+                    children,
+                })
+            });
             if let Ok(p) = &parsed {
                 if p.decode {
                     let eden = self.eden_texts(&p.note).unwrap_or_default();
@@ -335,9 +403,13 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 if !p.decode {
                     return Ok(Some(NoteDocument {
                         rev: p.note.rev,
-                        legacy_shape: p.legacy_shape,
+                        legacy_shape: p.note.shape != NoteShape::LiveSync,
+                        shape: p.note.shape,
+                        size: p.size,
+                        conflicts: p.conflicts,
                         id: p.note.id,
                         path: p.path,
+                        ctime: p.ctime,
                         mtime: p.mtime,
                         deleted: p.note.deleted,
                         content: None,
@@ -369,9 +441,13 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 };
                 Ok(Some(NoteDocument {
                     rev: p.note.rev,
-                    legacy_shape: p.legacy_shape,
+                    legacy_shape: p.note.shape != NoteShape::LiveSync,
+                    shape: p.note.shape,
+                    size: p.size,
+                    conflicts: p.conflicts,
                     id: p.note.id,
                     path: p.path,
+                    ctime: p.ctime,
                     mtime: p.mtime,
                     deleted: false,
                     content: Some(content),
@@ -423,7 +499,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         let mut parse_errors = 0;
 
         for doc in docs {
-            match serde_json::from_value::<LiveSyncNote>(doc.clone()) {
+            match self.parse_note(&doc) {
                 Ok(note) => {
                     // For obfuscated paths, extract both path and mtime from encrypted metadata
                     let (display_path, mtime) = if note.is_path_obfuscated() {
@@ -605,7 +681,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             .await
             .map_err(|e| LiveSyncError::Backend(Box::new(e)))?;
 
-        let note: LiveSyncNote = serde_json::from_value(doc)?;
+        let note = self.parse_note(&doc)?;
         if note.deleted {
             return Err(LiveSyncError::NoteNotFound(path.to_string()));
         }
@@ -646,8 +722,15 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         condition: WriteCondition<'_>,
     ) -> Result<Option<String>> {
         let doc_id = self.compute_doc_id(path);
-        self.write_note(&doc_id, path, content, condition, &self.settings.chunking)
-            .await
+        self.write_note(
+            &doc_id,
+            path,
+            content,
+            condition,
+            &self.settings.chunking,
+            None,
+        )
+        .await
     }
 
     /// [`Self::put_note_conditional_rev`] for a note whose document ID is
@@ -660,8 +743,51 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         content: &str,
         condition: WriteCondition<'_>,
     ) -> Result<Option<String>> {
-        self.write_note(doc_id, path, content, condition, &self.settings.chunking)
-            .await
+        self.write_note(
+            doc_id,
+            path,
+            content,
+            condition,
+            &self.settings.chunking,
+            None,
+        )
+        .await
+    }
+
+    /// Rewrites note `doc_id` in the shape LiveSync writes, holding
+    /// `content` and stamped with `times` rather than the current time,
+    /// provided the live document is still at revision `rev` and stored
+    /// under `path`. For repairing a note stored in another shape without
+    /// it looking edited: the caller passes the text and times read from
+    /// that revision. Fails with [`LiveSyncError::PreconditionFailed`] when
+    /// the note is missing, deleted, renamed or at another revision, and
+    /// with the backend's conflict error when it changes between that check
+    /// and the write. A failure says whether the note document itself was
+    /// sent ([`WriteFailure::note_sent`]): one that failed before that
+    /// (reading the note or the settings, storing a chunk) left the note as
+    /// it was.
+    pub async fn rewrite_note_at(
+        &self,
+        doc_id: &str,
+        path: &str,
+        content: &str,
+        rev: &str,
+        times: NoteTimes,
+    ) -> std::result::Result<Option<String>, WriteFailure> {
+        let sent = AtomicBool::new(false);
+        self.write_note(
+            doc_id,
+            path,
+            content,
+            WriteCondition::Revision(rev),
+            &self.settings.chunking,
+            Some((times, &sent)),
+        )
+        .await
+        .map_err(|error| WriteFailure {
+            error,
+            note_sent: sent.load(Ordering::SeqCst),
+        })
     }
 
     /// Create or update a note with a custom chunk size (for testing).
@@ -688,7 +814,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         config: &crate::chunking::ChunkingConfig,
     ) -> Result<()> {
         let doc_id = self.compute_doc_id(path);
-        self.write_note(&doc_id, path, content, WriteCondition::Any, config)
+        self.write_note(&doc_id, path, content, WriteCondition::Any, config, None)
             .await
             .map(drop)
     }
@@ -715,6 +841,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         content: &str,
         condition: WriteCondition<'_>,
         chunking: &crate::chunking::ChunkingConfig,
+        rewrite: Option<(NoteTimes, &AtomicBool)>,
     ) -> Result<Option<String>> {
         if let Some(reason) = &self.write_block {
             return Err(LiveSyncError::WritesBlocked(reason.clone()));
@@ -733,7 +860,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                         doc_type.unwrap_or("untyped").to_owned(),
                     ));
                 }
-                let note: LiveSyncNote = serde_json::from_value(doc)?;
+                let note = self.parse_note(&doc)?;
                 let deleted = note.deleted;
                 match condition {
                     WriteCondition::MustNotExist => {
@@ -776,6 +903,28 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                             ));
                         }
                     }
+                    WriteCondition::Revision(expected) => {
+                        if expected.is_empty() || note.rev.as_deref() != Some(expected) {
+                            return Err(LiveSyncError::PreconditionFailed(
+                                "Note changed; read it again before writing".into(),
+                            ));
+                        }
+                        if deleted {
+                            return Err(LiveSyncError::PreconditionFailed(
+                                "Note was deleted".into(),
+                            ));
+                        }
+                        let stored_path = if note.is_path_obfuscated() {
+                            self.decrypt_path_meta(&note.path)?.path
+                        } else {
+                            note.path.clone()
+                        };
+                        if stored_path != path {
+                            return Err(LiveSyncError::PreconditionFailed(
+                                "Note was renamed; read it again before writing".into(),
+                            ));
+                        }
+                    }
                     _ => {}
                 }
                 // A rewrite keeps the note's creation time; a note written
@@ -792,7 +941,10 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 (note.rev, if ctime > 0 { ctime } else { now })
             }
             Err(error) if B::is_not_found(&error) => {
-                if matches!(condition, WriteCondition::ContentHash(_)) {
+                if matches!(
+                    condition,
+                    WriteCondition::ContentHash(_) | WriteCondition::Revision(_)
+                ) {
                     return Err(LiveSyncError::PreconditionFailed(
                         "Note does not exist".into(),
                     ));
@@ -802,12 +954,32 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             Err(error) => return Err(LiveSyncError::Backend(Box::new(error))),
         };
 
+        let (times, sent) = rewrite.unzip();
+        let (ctime, mtime) = match times {
+            Some(times) => (times.ctime, times.mtime),
+            None => (ctime, now),
+        };
+
         // Chunks go first, so a reader never sees a note whose chunks are
         // missing because of this write.
         let pieces = split_content(content, chunking);
         if pieces.concat() != content {
             return Err(LiveSyncError::Encoding(
                 "the note's pieces do not rebuild its text".into(),
+            ));
+        }
+        // LiveSync inflates any piece that starts with its compression
+        // marker, whatever the vault's compression setting, and will not
+        // compress one that already does: such a piece cannot be stored so
+        // that it reads back as written.
+        if pieces
+            .iter()
+            .any(|piece| piece.starts_with(COMPRESSED_MARK))
+        {
+            return Err(LiveSyncError::Unrepresentable(
+                "the text holds LiveSync's compression marker (U+000E, \"LZ\", U+001D) where a \
+                 chunk begins, which LiveSync would read as compressed data"
+                    .into(),
             ));
         }
         let mut children = Vec::new();
@@ -821,7 +993,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
         let mut note = if encrypted {
             serde_json::json!({
                 "_id": doc_id,
-                "path": self.obfuscate_path(path, now, ctime, size, &children)?,
+                "path": self.obfuscate_path(path, mtime, ctime, size, &children)?,
                 "ctime": 0,
                 "mtime": 0,
                 "size": 0,
@@ -834,7 +1006,7 @@ impl<B: SyncBackend> LiveSyncClient<B> {
                 "_id": doc_id,
                 "path": path,
                 "ctime": ctime,
-                "mtime": now,
+                "mtime": mtime,
                 "size": size,
                 "children": children,
                 "type": "plain",
@@ -858,6 +1030,16 @@ impl<B: SyncBackend> LiveSyncClient<B> {
             if let Some(reason) = write_block(&fresh, encrypted) {
                 return Err(LiveSyncError::WritesBlocked(reason));
             }
+            // Published at open but gone now: the vault would open
+            // read-only, since how it stores notes is no longer stated.
+            if self.opened_encrypt.is_some() && fresh.tweak_values.encrypt.is_none() {
+                return Err(LiveSyncError::WritesBlocked(
+                    "the vault no longer publishes its encryption setting".into(),
+                ));
+            }
+        }
+        if let Some(sent) = sent {
+            sent.store(true, Ordering::SeqCst);
         }
         self.backend
             .put_document_rev(doc_id, existing_rev.as_deref(), note)
@@ -1059,12 +1241,211 @@ impl<B: SyncBackend> LiveSyncClient<B> {
     /// note document with `e_` or a `data` key, which LiveSync never puts
     /// on a chunked note.
     fn piece_encoding(&self, note: &LiveSyncNote) -> PieceEncoding {
-        let old_writer = self.crypto.is_some() && (note.encrypted || !note.data.is_empty());
-        if note.doc_type == "plain" || old_writer {
-            PieceEncoding::Text
-        } else {
-            PieceEncoding::Base64
+        let by_type = || {
+            if note.doc_type == "plain" {
+                PieceEncoding::Text
+            } else {
+                PieceEncoding::Base64
+            }
+        };
+        match note.shape {
+            NoteShape::LiveSync => by_type(),
+            // Its encoder: encrypted raw text under E2EE, base64 without.
+            NoteShape::OldWriter if self.crypto.is_some() => PieceEncoding::LiteralText,
+            NoteShape::OldWriter => PieceEncoding::LiteralBase64,
+            // A guess: a marked document in an encrypted vault most likely
+            // came from a writer like the old one.
+            NoteShape::Unknown
+                if self.crypto.is_some() && (note.encrypted || !note.data.is_empty()) =>
+            {
+                PieceEncoding::Text
+            }
+            NoteShape::Unknown => by_type(),
         }
+    }
+
+    /// Parses a stored note document and records its [`NoteShape`].
+    fn parse_note(&self, doc: &serde_json::Value) -> Result<LiveSyncNote> {
+        let mut note: LiveSyncNote = serde_json::from_value(doc.clone())?;
+        note.shape = self.note_shape(doc);
+        Ok(note)
+    }
+
+    /// Who could have written `doc` (see [`NoteShape`]). A document with
+    /// none of the marks LiveSync never writes (`data` or `e_` on the note
+    /// document, Eden entries in the clear under E2EE) is LiveSync's. One
+    /// with marks is the old writer's only if it is exactly what that
+    /// writer stored (`put_note_conditional` at commit 77dc3df):
+    ///
+    /// - under E2EE: `type: "newnote"`, `data: ""`, `e_: true`, an obfuscated
+    ///   `path`, outer `mtime`, `ctime` and `size` 0, `children: []`, and an
+    ///   `eden` object whose entries are chunk IDs (`h:+`) holding
+    ///   `{data: "%=…", epoch}`; no other keys;
+    /// - without: `type: "newnote"`, `e_: false` and a `data` string.
+    pub fn note_shape(&self, doc: &serde_json::Value) -> NoteShape {
+        let encrypted = self.crypto.is_some();
+        let eden = doc.get("eden");
+        let eden_in_clear = eden.and_then(|e| e.as_object()).is_some_and(|e| {
+            e.keys()
+                .any(|k| k != "h:++encrypted-hkdf" && k != "h:++encrypted")
+        });
+        let marked =
+            doc.get("data").is_some() || doc.get("e_").is_some() || (encrypted && eden_in_clear);
+        if !marked {
+            return NoteShape::LiveSync;
+        }
+        let str_of = |k: &str| doc.get(k).and_then(|v| v.as_str());
+        let newnote = str_of("type") == Some("newnote");
+        let old = if encrypted {
+            const KEYS: [&str; 11] = [
+                "_id", "_rev", "path", "data", "mtime", "ctime", "size", "type", "children", "e_",
+                "eden",
+            ];
+            let only_known_keys = doc.as_object().is_some_and(|o| {
+                o.keys()
+                    .all(|k| KEYS.contains(&k.as_str()) || k == "_conflicts")
+            });
+            let zero = |k: &str| doc.get(k).and_then(|v| v.as_i64()) == Some(0);
+            let eden_ok = eden.and_then(|e| e.as_object()).is_some_and(|entries| {
+                entries.iter().all(|(id, entry)| {
+                    id.starts_with("h:+")
+                        && entry.as_object().is_some_and(|e| {
+                            e.keys().all(|k| k == "data" || k == "epoch")
+                                && e.get("data")
+                                    .and_then(|d| d.as_str())
+                                    .is_some_and(|d| d.starts_with("%="))
+                                && e.get("epoch").is_some_and(|v| v.is_number())
+                        })
+                })
+            });
+            newnote
+                && only_known_keys
+                && str_of("data") == Some("")
+                && doc.get("e_").and_then(|v| v.as_bool()) == Some(true)
+                && str_of("path").is_some_and(|p| p.starts_with(OBFUSCATED_PATH_PREFIX))
+                && zero("mtime")
+                && zero("ctime")
+                && zero("size")
+                && doc
+                    .get("children")
+                    .and_then(|c| c.as_array())
+                    .is_some_and(|c| c.is_empty())
+                && eden_ok
+        } else {
+            newnote
+                && str_of("data").is_some()
+                && doc.get("e_").and_then(|v| v.as_bool()) == Some(false)
+        };
+        if old {
+            NoteShape::OldWriter
+        } else {
+            NoteShape::Unknown
+        }
+    }
+
+    /// Checks that `doc` is a markdown note exactly as LiveSync writes it
+    /// under E2EE (see `write_note`): its keys, type `plain`, empty outer
+    /// `children` and `eden`, zero outer `mtime`, `ctime` and `size`, an
+    /// obfuscated `path` whose metadata has exactly `path`, `mtime`,
+    /// `ctime`, `size` and `children`, and every child an encrypted
+    /// `leaf` (`h:+` ID, `e_: true`, `%=` data) whose texts add up to
+    /// `size` bytes. A `_conflicts` key is ignored. `Err` says what
+    /// differs; it never holds note text.
+    pub async fn check_livesync_shape(
+        &self,
+        doc: &serde_json::Value,
+    ) -> std::result::Result<(), String> {
+        let Some(crypto) = &self.crypto else {
+            return Err("the vault is not end-to-end encrypted".into());
+        };
+        let Some(object) = doc.as_object() else {
+            return Err("the document is not an object".into());
+        };
+        let mut keys: Vec<&str> = object
+            .keys()
+            .map(String::as_str)
+            .filter(|k| *k != "_conflicts")
+            .collect();
+        keys.sort_unstable();
+        let expected = [
+            "_id", "_rev", "children", "ctime", "eden", "mtime", "path", "size", "type",
+        ];
+        if keys != expected {
+            return Err(format!("its keys are {keys:?}"));
+        }
+        if doc["type"] != "plain" {
+            return Err("its type is not plain".into());
+        }
+        if doc["children"] != serde_json::json!([]) || doc["eden"] != serde_json::json!({}) {
+            return Err("its outer children or eden are not empty".into());
+        }
+        for zeroed in ["ctime", "mtime", "size"] {
+            if doc[zeroed] != 0 {
+                return Err(format!("its outer {zeroed} is not 0"));
+            }
+        }
+        let Some(encrypted_meta) = doc["path"]
+            .as_str()
+            .and_then(|p| p.strip_prefix(OBFUSCATED_PATH_PREFIX))
+        else {
+            return Err("its path is not obfuscated".into());
+        };
+        let meta: serde_json::Value = crypto
+            .decrypt(encrypted_meta)
+            .ok()
+            .and_then(|m| serde_json::from_str(&m).ok())
+            .ok_or("its path metadata does not decrypt")?;
+        let mut meta_keys: Vec<&str> = meta
+            .as_object()
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        meta_keys.sort_unstable();
+        if meta_keys != ["children", "ctime", "mtime", "path", "size"] {
+            return Err(format!("its path metadata has the keys {meta_keys:?}"));
+        }
+        let children: Vec<String> = meta["children"]
+            .as_array()
+            .and_then(|c| {
+                c.iter()
+                    .map(|v| v.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or("its children are not a list of chunk IDs")?;
+        let chunks = self
+            .backend
+            .bulk_get_documents(&children)
+            .await
+            .map_err(|_| "its chunks could not be fetched".to_string())?;
+        let mut bytes = 0usize;
+        for id in &children {
+            let Some(chunk) = chunks.get(id) else {
+                return Err(format!("its chunk {id} is missing"));
+            };
+            let mut chunk_keys: Vec<&str> = chunk
+                .as_object()
+                .map(|c| c.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            chunk_keys.sort_unstable();
+            let data = chunk["data"].as_str().unwrap_or("");
+            if !id.starts_with("h:+")
+                || chunk_keys != ["_id", "_rev", "data", "e_", "type"]
+                || chunk["type"] != "leaf"
+                || chunk["e_"] != true
+                || !data.starts_with("%=")
+            {
+                return Err(format!("its chunk {id} is not an encrypted leaf"));
+            }
+            // Read as the plugin reads it: a chunk it stored compressed
+            // counts with its inflated text.
+            bytes += self
+                .decode_piece(data, PieceEncoding::Text)
+                .map_err(|_| format!("its chunk {id} does not decode"))?
+                .len();
+        }
+        if meta["size"].as_u64() != Some(bytes as u64) {
+            return Err("its size is not the byte length of its text".into());
+        }
+        Ok(())
     }
 
     /// Decode one stored piece of a note as LiveSync reads it: compression
@@ -1072,7 +1453,11 @@ impl<B: SyncBackend> LiveSyncClient<B> {
     /// decrypted under E2EE, and base64 decoded for a binary note, whose
     /// bytes must then be UTF-8.
     fn decode_piece(&self, data: &str, encoding: PieceEncoding) -> Result<String> {
-        let data = inflate_marked(data.to_owned())?;
+        let data = if encoding.compressed() {
+            inflate_marked(data.to_owned())?
+        } else {
+            data.to_owned()
+        };
         let text = match &self.crypto {
             Some(crypto) => crypto.decrypt(&data)?,
             None => data,
@@ -1169,35 +1554,20 @@ impl<B: SyncBackend> LiveSyncClient<B> {
 /// A decrypted piece as text: inflated if marked compressed, and decoded
 /// from base64 for a binary note.
 fn finish_piece(text: String, encoding: PieceEncoding) -> Result<String> {
-    let text = inflate_marked(text)?;
+    let text = if encoding.compressed() {
+        inflate_marked(text)?
+    } else {
+        text
+    };
     match encoding {
-        PieceEncoding::Text => Ok(text),
-        PieceEncoding::Base64 => {
+        PieceEncoding::Text | PieceEncoding::LiteralText => Ok(text),
+        PieceEncoding::Base64 | PieceEncoding::LiteralBase64 => {
             let bytes = BASE64
                 .decode(&text)
                 .map_err(|e| LiveSyncError::Encoding(format!("binary piece is not base64: {e}")))?;
             String::from_utf8(bytes).map_err(|e| LiveSyncError::Encoding(e.to_string()))
         }
     }
-}
-
-/// Whether a note document has a shape LiveSync's own writer never
-/// produces for a markdown file: a `data` or `e_` key on the note document
-/// (current LiveSync refuses such a document under E2EE), type `newnote`
-/// (binary, whose chunks LiveSync reads as base64), or plaintext Eden
-/// entries. This crate's earlier writer produced all of them.
-fn is_legacy_shape(doc: &serde_json::Value) -> bool {
-    let eden_plaintext = doc
-        .get("eden")
-        .and_then(|e| e.as_object())
-        .is_some_and(|e| {
-            e.keys()
-                .any(|k| k != "h:++encrypted-hkdf" && k != "h:++encrypted")
-        });
-    doc.get("data").is_some()
-        || doc.get("e_").is_some()
-        || doc.get("type").and_then(|t| t.as_str()) == Some("newnote")
-        || eden_plaintext
 }
 
 /// Convert file path to LiveSync document ID (base64 encoded).

@@ -189,7 +189,7 @@ impl NoteStamp {
     }
 }
 
-fn version_of(content: &str) -> String {
+pub(crate) fn version_of(content: &str) -> String {
     content_hash(content)[..VERSION_LEN].to_string()
 }
 
@@ -226,6 +226,11 @@ async fn guard_writable<B: SyncBackend + 'static>(vault: &Vault<B>, path: &str) 
     if is_guide_path(path) {
         return Err(VaultError::ProtectedNote);
     }
+    guard_vault_writable(vault).await
+}
+
+/// [`guard_writable`] without the guide's protection.
+pub(crate) async fn guard_vault_writable<B: SyncBackend + 'static>(vault: &Vault<B>) -> Result<()> {
     let shared = &vault.shared;
     if shared.health().state == VaultState::Rebuilt {
         return Err(VaultError::Rebuilt);
@@ -287,7 +292,7 @@ impl<B: SyncBackend + 'static> Vault<B> {
     /// Waits for the first load. Once CouchDB has refused the credentials
     /// the mirror serves nothing more: every operation fails with
     /// [`VaultError::CredentialsRejected`].
-    async fn loaded(&self) -> Result<()> {
+    pub(crate) async fn loaded(&self) -> Result<()> {
         if let Some(error) = self.shared.stopped() {
             return Err(error);
         }

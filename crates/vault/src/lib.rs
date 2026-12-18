@@ -15,6 +15,7 @@ pub mod memory;
 mod mirror;
 mod ops;
 mod paths;
+mod repair;
 mod search;
 mod sync;
 mod text;
@@ -35,6 +36,7 @@ pub use ops::{
     AppendResult, EditResult, HeadingEntry, ListEntry, ListPage, ListSort, NoteStamp, Outline,
     ReadResult, SearchHit, SearchResults, WriteResult,
 };
+pub use repair::{LegacyNote, RepairOutcome, SkipReason};
 pub use search::Snippet;
 
 /// The largest note a write may produce.
@@ -423,6 +425,9 @@ pub(crate) fn backend_error<B: SyncBackend>(error: &B::Error) -> VaultError {
 
 /// A client failure that is not about a particular note's state.
 pub(crate) fn client_error<B: SyncBackend>(error: &LiveSyncError) -> VaultError {
+    if let LiveSyncError::Unrepresentable(reason) = error {
+        return VaultError::InvalidArgument(reason.clone());
+    }
     if let LiveSyncError::Backend(inner) = error {
         if let Some(inner) = inner.downcast_ref::<B::Error>() {
             return backend_error::<B>(inner);
@@ -467,6 +472,8 @@ fn check_settings(settings: &RemoteSettings, passphrase: Option<&str>) -> Result
         Some("the vault is not end-to-end encrypted, and writing to an unencrypted vault is not supported")
     } else if tweaks.encrypt.is_none() {
         Some("the vault publishes no LiveSync settings (an older LiveSync version), so how it names and stores notes is unknown")
+    } else if tweaks.encrypt == Some(false) {
+        Some("the vault's settings say it is not end-to-end encrypted, though it was opened as encrypted")
     } else if tweaks.handle_filename_case_sensitive == Some(true) {
         Some("the vault treats file names as case-sensitive, which is not supported for writing")
     } else if tweaks.id_derivation_version.is_some_and(|v| v != 0) {
@@ -694,15 +701,18 @@ impl<B: SyncBackend + 'static> Vault<B> {
     }
 
     /// Paths of mirrored notes stored in a shape LiveSync itself does not
-    /// write (by an earlier version of this crate). Editing one through
-    /// these tools rewrites it in LiveSync's shape.
+    /// write (by an earlier version of this crate), including one hidden
+    /// behind another spelling of its path. Editing one through these tools
+    /// rewrites it in LiveSync's shape.
     pub fn legacy_shape_paths(&self) -> Vec<String> {
-        self.shared
+        let mut paths: Vec<String> = self
+            .shared
             .read()
-            .notes
-            .iter()
-            .filter(|(_, note)| note.legacy_shape)
-            .map(|(path, _)| path.clone())
-            .collect()
+            .all_notes()
+            .filter(|note| note.legacy_shape)
+            .map(|note| note.path.clone())
+            .collect();
+        paths.sort();
+        paths
     }
 }

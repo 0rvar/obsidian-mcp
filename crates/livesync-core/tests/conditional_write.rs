@@ -39,6 +39,9 @@ impl SyncBackend for Backend {
     async fn list_note_documents(&self) -> Result<Vec<Value>, Error> {
         Ok(self.0.lock().unwrap().docs.values().cloned().collect())
     }
+    async fn get_document_with_conflicts(&self, id: &str) -> Result<Value, Error> {
+        self.get_document(id).await
+    }
     async fn get_document(&self, id: &str) -> Result<Value, Error> {
         let mut s = self.0.lock().unwrap();
         if s.unavailable {

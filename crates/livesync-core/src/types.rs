@@ -88,6 +88,26 @@ impl LiveSyncSettings {
     }
 }
 
+/// Who could have written a note document, judged from its shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteShape {
+    /// A shape LiveSync itself writes: no `data` or `e_` on the note
+    /// document and no Eden entries in the clear. Text (`plain`) or
+    /// binary (`newnote`, base64 pieces).
+    #[default]
+    LiveSync,
+    /// Exactly what this crate's earlier writer (commit 77dc3df) stored:
+    /// type `newnote` with `data: ""` and `e_` on the note document, raw
+    /// text in the pieces under E2EE (base64 without), Eden entries keyed
+    /// by chunk ID. Its text is known and it can be rewritten.
+    OldWriter,
+    /// Marks LiveSync never writes, in a combination the old writer did not
+    /// produce either. Its text is a best guess; it is never rewritten
+    /// automatically.
+    Unknown,
+}
+
 /// LiveSync note document (type: "newnote" or "plain")
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSyncNote {
@@ -118,6 +138,10 @@ pub struct LiveSyncNote {
     /// Eden storage - newer LiveSync versions store content here
     #[serde(default)]
     pub eden: serde_json::Value,
+    /// Set from the stored document when it is parsed (see
+    /// `LiveSyncClient::note_shape`); decides how the pieces are read.
+    #[serde(skip)]
+    pub shape: NoteShape,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -252,12 +276,20 @@ pub struct NoteDocument {
     /// The document revision this was decoded from.
     pub rev: Option<String>,
     pub path: String,
+    /// Creation and modification times in milliseconds since the epoch.
+    pub ctime: i64,
     pub mtime: i64,
+    /// The size in bytes the document declares for the text.
+    pub size: i64,
+    /// Other live leaf revisions of the document (CouchDB's `_conflicts`),
+    /// when it was fetched with them.
+    pub conflicts: Vec<String>,
     /// LiveSync's soft-delete flag; such a note has no content.
     pub deleted: bool,
-    /// Stored in a shape LiveSync itself never writes for markdown (see
-    /// `LiveSyncClient::decode_note_documents`); rewriting the note fixes it.
+    /// Stored in a shape LiveSync itself never writes (`shape` is not
+    /// [`NoteShape::LiveSync`]).
     pub legacy_shape: bool,
+    pub shape: NoteShape,
     pub content: Option<String>,
 }
 

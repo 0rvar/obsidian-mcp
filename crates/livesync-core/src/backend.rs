@@ -34,6 +34,14 @@ pub trait SyncBackend: Send + Sync {
         false
     }
 
+    /// Whether a failed write may still have been applied: no answer came
+    /// (a timeout, a dropped connection) or a gateway answered for the
+    /// store. `false` only when the store itself refused the write or the
+    /// request never left. Unknown errors count as possibly applied.
+    fn may_have_landed(_error: &Self::Error) -> bool {
+        true
+    }
+
     /// Fetch unified remote settings (sync params + tweak values from milestone).
     async fn get_remote_settings(&self) -> Result<RemoteSettings, Self::Error>;
 
@@ -44,6 +52,14 @@ pub trait SyncBackend: Send + Sync {
 
     /// Fetch a single document by ID.
     async fn get_document(&self, doc_id: &str) -> Result<serde_json::Value, Self::Error>;
+
+    /// [`Self::get_document`] with the IDs of the document's other live
+    /// leaf revisions in `_conflicts` (CouchDB's `?conflicts=true`); the
+    /// key is absent when there are none.
+    async fn get_document_with_conflicts(
+        &self,
+        doc_id: &str,
+    ) -> Result<serde_json::Value, Self::Error>;
 
     /// Fetch the current (winning) revision of several documents by ID.
     /// Returns a map of doc_id -> document JSON; a document that does not

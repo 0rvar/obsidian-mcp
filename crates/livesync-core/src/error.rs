@@ -20,6 +20,10 @@ pub enum LiveSyncError {
     #[error("Chunk {0} already exists with different content")]
     ChunkCollision(String),
 
+    /// The text cannot be stored so that LiveSync reads it back unchanged.
+    #[error("{0}")]
+    Unrepresentable(String),
+
     #[error("Chunk {0} of a note is missing")]
     MissingChunk(String),
 

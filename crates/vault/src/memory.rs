@@ -25,7 +25,13 @@ pub enum MemoryError {
     Unauthorized,
     #[error("forbidden")]
     Forbidden,
+    /// The write was sent and no answer came: it may or may not be stored.
+    #[error("no response")]
+    ResponseLost,
 }
+
+/// A change made to a document before it is stored.
+type Tamper = Box<dyn FnOnce(&mut Value) + Send>;
 
 #[derive(Default)]
 struct State {
@@ -63,6 +69,20 @@ struct State {
     put_held: bool,
     /// Reads of each document (single and bulk).
     fetches: HashMap<String, usize>,
+    /// Changes the next note document before it is stored, as a server
+    /// that stores something other than what it was sent would.
+    tamper_put: Option<Tamper>,
+    /// Other live leaf revisions per document, reported as `_conflicts`.
+    conflicts: HashMap<String, Vec<String>>,
+    /// The next note-document write is answered with `ResponseLost` and
+    /// stored only on [`MemoryBackend::apply_deferred_put`].
+    defer_put: bool,
+    /// The next chunk write is stored and answered with `ResponseLost`.
+    lose_chunk_response: bool,
+    /// The next note-document write is stored and answered without a
+    /// revision.
+    answer_without_rev: bool,
+    deferred: Option<(String, Value)>,
 }
 
 /// A shared in-memory database; clones see the same documents.
@@ -228,6 +248,69 @@ impl MemoryBackend {
         }
     }
 
+    /// Changes the next note document written (not a chunk) with `change`
+    /// before storing it.
+    /// Gives document `id` another live leaf revision `rev`, as when two
+    /// devices changed it before either saw the other's change. The current
+    /// document stays the winner.
+    pub fn add_conflict(&self, id: &str, rev: &str) {
+        self.state()
+            .conflicts
+            .entry(id.into())
+            .or_default()
+            .push(rev.into());
+    }
+
+    /// Stores the next chunk write and answers it with `ResponseLost`, as
+    /// when the connection drops after the request was sent.
+    pub fn lose_next_chunk_response(&self) {
+        self.state().lose_chunk_response = true;
+    }
+
+    /// Stores the next note-document write and answers it without a
+    /// revision.
+    pub fn answer_next_put_without_revision(&self) {
+        self.state().answer_without_rev = true;
+    }
+
+    /// Answers the next note-document write with `ResponseLost` without
+    /// storing it, as when it is still on its way; see
+    /// [`Self::apply_deferred_put`].
+    pub fn defer_next_put(&self) {
+        self.state().defer_put = true;
+    }
+
+    /// Stores the write held back by [`Self::defer_next_put`], if its base
+    /// revision is still current. Returns whether it was stored.
+    pub fn apply_deferred_put(&self) -> bool {
+        let stored = {
+            let mut state = self.state();
+            match state.deferred.take() {
+                Some((id, doc)) => {
+                    let base = doc["_rev"].as_str().map(str::to_owned);
+                    let current = state
+                        .docs
+                        .get(&id)
+                        .and_then(|d| d["_rev"].as_str())
+                        .map(str::to_owned);
+                    if base == current {
+                        Self::store(&mut state, &id, doc);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            }
+        };
+        self.notify.notify_waiters();
+        stored
+    }
+
+    pub fn tamper_next_put(&self, change: impl FnOnce(&mut Value) + Send + 'static) {
+        self.state().tamper_put = Some(Box::new(change));
+    }
+
     /// Stores the next `n` note-document writes but answers each with
     /// `Unavailable`, as if the response were lost.
     pub fn lose_write_responses(&self, n: usize) {
@@ -383,6 +466,10 @@ impl SyncBackend for MemoryBackend {
         matches!(error, MemoryError::Forbidden)
     }
 
+    fn may_have_landed(error: &MemoryError) -> bool {
+        matches!(error, MemoryError::ResponseLost)
+    }
+
     async fn get_remote_settings(&self) -> Result<RemoteSettings, MemoryError> {
         let released = {
             let mut state = self.state();
@@ -421,6 +508,14 @@ impl SyncBackend for MemoryBackend {
         Self::check(&state)?;
         *state.fetches.entry(id.into()).or_default() += 1;
         state.docs.get(id).cloned().ok_or(MemoryError::NotFound)
+    }
+
+    async fn get_document_with_conflicts(&self, id: &str) -> Result<Value, MemoryError> {
+        let mut doc = self.get_document(id).await?;
+        if let Some(revs) = self.state().conflicts.get(id).filter(|r| !r.is_empty()) {
+            doc["_conflicts"] = serde_json::json!(revs);
+        }
+        Ok(doc)
     }
 
     async fn bulk_get_documents(
@@ -465,7 +560,7 @@ impl SyncBackend for MemoryBackend {
         &self,
         id: &str,
         rev: Option<&str>,
-        doc: Value,
+        mut doc: Value,
     ) -> Result<Option<String>, MemoryError> {
         let (written, lost, released) = {
             let mut state = self.state();
@@ -478,11 +573,34 @@ impl SyncBackend for MemoryBackend {
                 return Err(MemoryError::Conflict);
             }
             let leaf = doc["type"] == "leaf";
+            if !leaf && state.defer_put {
+                state.defer_put = false;
+                if let Some(rev) = rev {
+                    doc["_rev"] = rev.into();
+                }
+                state.deferred = Some((id.to_owned(), doc));
+                return Err(MemoryError::ResponseLost);
+            }
+            if !leaf {
+                if let Some(change) = state.tamper_put.take() {
+                    change(&mut doc);
+                }
+            }
             let written = Self::store(&mut state, id, doc);
-            let lost = !leaf && state.lose_responses > 0;
+            let mut lost = !leaf && state.lose_responses > 0;
             if lost {
                 state.lose_responses -= 1;
             }
+            if leaf && state.lose_chunk_response {
+                state.lose_chunk_response = false;
+                lost = true;
+            }
+            let written = if !leaf && state.answer_without_rev {
+                state.answer_without_rev = false;
+                None
+            } else {
+                Some(written)
+            };
             let released = (!leaf && state.hold_put).then(|| {
                 state.hold_put = false;
                 state.put_held = true;
@@ -495,9 +613,9 @@ impl SyncBackend for MemoryBackend {
             released.await;
         }
         if lost {
-            return Err(MemoryError::Unavailable);
+            return Err(MemoryError::ResponseLost);
         }
-        Ok(Some(written))
+        Ok(written)
     }
 
     async fn list_document_ids(

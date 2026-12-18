@@ -296,3 +296,40 @@ async fn a_bulk_answer_missing_rows_is_an_error() {
         .is_err());
     handle.join().unwrap();
 }
+
+#[tokio::test]
+async fn conflicts_are_asked_for_by_query() {
+    let doc = serde_json::json!({"_id": "f:a", "_rev": "2-b", "_conflicts": ["2-a"]});
+    let (url, handle) = server(vec![("200 OK", doc.to_string())]);
+    let backend = CouchDbBackend::new(&url, "vault", "user", "password")
+        .await
+        .unwrap();
+    let got = backend.get_document_with_conflicts("f:a").await.unwrap();
+    assert_eq!(got["_conflicts"][0], "2-a");
+    let requests = handle.join().unwrap();
+    assert!(requests[0].starts_with("GET /vault/f%3Aa?conflicts=true "));
+}
+
+/// A write CouchDB refused (4xx) did not land; a gateway's 5xx, or a
+/// request that never connected, says nothing about whether it did or
+/// cannot have, respectively.
+#[tokio::test]
+async fn whether_a_failed_write_may_have_landed() {
+    use livesync_couchdb::CouchDbError;
+    let http = |status| CouchDbError::Http {
+        status,
+        body: String::new(),
+    };
+    assert!(!CouchDbBackend::may_have_landed(&http(409)));
+    assert!(!CouchDbBackend::may_have_landed(&http(403)));
+    assert!(CouchDbBackend::may_have_landed(&http(502)));
+    assert!(CouchDbBackend::may_have_landed(&http(504)));
+    let backend = CouchDbBackend::new("http://127.0.0.1:1", "vault", "user", "password")
+        .await
+        .unwrap();
+    let refused = backend
+        .put_document_rev("a", None, serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(!CouchDbBackend::may_have_landed(&refused), "{refused:?}");
+}

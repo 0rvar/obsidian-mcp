@@ -32,6 +32,35 @@ pub struct CouchDbBackend {
 }
 
 impl CouchDbBackend {
+    /// GET one document, with `query` (empty or starting with `?`).
+    async fn fetch_document(
+        &self,
+        doc_id: &str,
+        query: &str,
+    ) -> Result<serde_json::Value, CouchDbError> {
+        let url = format!("{}/{}{query}", self.db_url(), urlencoding::encode(doc_id));
+
+        let response = self
+            .client
+            .get(&url)
+            .header("Authorization", &self.auth_header)
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(CouchDbError::NotFound(doc_id.to_string()));
+        }
+
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(CouchDbError::Http { status, body });
+        }
+
+        Ok(response.json().await?)
+    }
+
     /// Create a CouchDB backend without changing the database.
     pub async fn new(
         url: &str,
@@ -167,6 +196,18 @@ impl SyncBackend for CouchDbBackend {
         matches!(error, CouchDbError::Http { status: 403, .. })
     }
 
+    /// CouchDB answers a refused write with a 4xx status. A 5xx can come
+    /// from a proxy that gave up waiting while CouchDB went on, and a
+    /// transport error after the request was sent leaves the outcome open.
+    fn may_have_landed(error: &Self::Error) -> bool {
+        match error {
+            CouchDbError::Http { status, .. } => *status >= 500,
+            CouchDbError::NotFound(_) => false,
+            CouchDbError::Reqwest(e) => !(e.is_connect() || e.is_builder()),
+            CouchDbError::Json(_) => true,
+        }
+    }
+
     async fn get_remote_settings(&self) -> Result<RemoteSettings, Self::Error> {
         // Fetch sync parameters document
         let sync_params = self.fetch_sync_parameters().await?;
@@ -239,27 +280,14 @@ impl SyncBackend for CouchDbBackend {
     }
 
     async fn get_document(&self, doc_id: &str) -> Result<serde_json::Value, Self::Error> {
-        let url = format!("{}/{}", self.db_url(), urlencoding::encode(doc_id));
+        self.fetch_document(doc_id, "").await
+    }
 
-        let response = self
-            .client
-            .get(&url)
-            .header("Authorization", &self.auth_header)
-            .header("Accept", "application/json")
-            .send()
-            .await?;
-
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(CouchDbError::NotFound(doc_id.to_string()));
-        }
-
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let body = response.text().await.unwrap_or_default();
-            return Err(CouchDbError::Http { status, body });
-        }
-
-        Ok(response.json().await?)
+    async fn get_document_with_conflicts(
+        &self,
+        doc_id: &str,
+    ) -> Result<serde_json::Value, Self::Error> {
+        self.fetch_document(doc_id, "?conflicts=true").await
     }
 
     async fn bulk_get_documents(
