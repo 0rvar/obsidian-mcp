@@ -1,7 +1,7 @@
 //! The process's one vault connection, opened by the first authenticated
 //! request with that request's credentials.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -36,20 +36,51 @@ impl Connector<CouchDbBackend> for CouchDbConnector {
 }
 
 /// Checks sign-in credentials against CouchDB for the auth crate.
-pub struct CouchDbVerifier(pub VaultConfig);
+pub struct CouchDbVerifier {
+    config: Arc<VaultConfig>,
+    /// Held by a check until it has ended, key derivation included.
+    slot: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl CouchDbVerifier {
+    pub fn new(config: VaultConfig) -> Self {
+        Self { config: Arc::new(config), slot: Arc::default() }
+    }
+}
+
+/// Runs `check` in a task that holds `slot` until `check` has ended, and
+/// waits at most `wait` for it (the time spent waiting for the slot
+/// included). Giving up leaves the task running with the slot: a key
+/// derivation on the blocking pool can't be stopped, and the next check
+/// must not start beside it. `None` when the wait ran out.
+async fn run_exclusive<T: Send + 'static>(
+    slot: &Arc<tokio::sync::Mutex<()>>,
+    wait: Duration,
+    check: impl std::future::Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let slot = slot.clone();
+    let task = tokio::spawn(async move {
+        let _held = slot.lock_owned().await;
+        check.await
+    });
+    tokio::time::timeout(wait, task).await.ok()?.ok()
+}
 
 #[async_trait]
 impl CredentialVerifier for CouchDbVerifier {
     async fn verify(&self, creds: &VaultCredentials) -> Result<(), VerifyError> {
         let creds = to_vault_credentials(creds);
-        match tokio::time::timeout(CONNECT_TIMEOUT, obsidian_vault::verify_credentials(&self.0, &creds)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(VaultError::CredentialsRejected)) => Err(VerifyError::Rejected),
-            Ok(Err(error)) => {
+        let config = self.config.clone();
+        // The CouchDB client's own request timeouts end the task.
+        let check = async move { obsidian_vault::verify_credentials(&config, &creds).await };
+        match run_exclusive(&self.slot, CONNECT_TIMEOUT, check).await {
+            Some(Ok(())) => Ok(()),
+            Some(Err(VaultError::CredentialsRejected)) => Err(VerifyError::Rejected),
+            Some(Err(error)) => {
                 tracing::warn!(%error, "sign-in check could not complete");
                 Err(VerifyError::Unavailable)
             }
-            Err(_) => Err(VerifyError::Unavailable),
+            None => Err(VerifyError::Unavailable),
         }
     }
 }
@@ -67,9 +98,22 @@ pub fn to_vault_credentials(c: &VaultCredentials) -> Credentials {
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
-    fn matches(&self, other: &Fingerprint) -> bool {
+    pub(crate) fn matches(&self, other: &Fingerprint) -> bool {
         self.0.ct_eq(&other.0).into()
     }
+}
+
+/// What [`VaultHolder::peek`] found.
+pub enum Peek<B: SyncBackend + 'static> {
+    /// Open with these credentials and usable.
+    Open(Vault<B>),
+    /// Open with these credentials, but CouchDB refused them since; the
+    /// connection is dropped.
+    Rejected,
+    /// Open with other credentials.
+    Other,
+    /// Nothing usable is open.
+    Closed,
 }
 
 struct Current<B: SyncBackend + 'static> {
@@ -145,6 +189,25 @@ impl<B: SyncBackend + 'static> VaultHolder<B> {
         }
     }
 
+    /// The open vault if these credentials opened it, without connecting or
+    /// replacing anything.
+    pub fn peek(&self, creds: &VaultCredentials) -> Peek<B> {
+        let fingerprint = self.fingerprint(creds);
+        let rejected = {
+            let current = self.lock();
+            match current.as_ref() {
+                None => return Peek::Closed,
+                Some(c) if !c.fingerprint.matches(&fingerprint) => return Peek::Other,
+                Some(c) => c.vault.status().state == VaultState::CredentialsRejected,
+            }
+        };
+        match self.matching(&fingerprint) {
+            Some(v) => Peek::Open(v),
+            None if rejected => Peek::Rejected,
+            None => Peek::Closed,
+        }
+    }
+
     /// The vault for these credentials: the open one when they match it,
     /// otherwise a new connection that replaces it once CouchDB accepts the
     /// credentials. Refused credentials leave the open vault in place.
@@ -192,7 +255,6 @@ impl<B: SyncBackend + 'static> VaultHolder<B> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     use obsidian_vault::memory::MemoryBackend;
     use obsidian_vault::VaultOptions;
@@ -286,5 +348,27 @@ mod tests {
         let mut with_passphrase = creds("two");
         with_passphrase.passphrase = Some(String::new());
         assert!(!holder.fingerprint(&with_passphrase).matches(&holder.fingerprint(&creds("two"))));
+    }
+
+    #[tokio::test]
+    async fn a_check_the_caller_gave_up_on_keeps_the_next_one_waiting() {
+        let slot = Arc::default();
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let check = |secs: u64| {
+            let (running, most) = (running.clone(), most.clone());
+            async move {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                // Stands in for a key derivation that outlives the wait.
+                tokio::time::sleep(Duration::from_millis(secs)).await;
+                running.fetch_sub(1, Ordering::SeqCst);
+                secs
+            }
+        };
+        assert_eq!(run_exclusive(&slot, Duration::from_millis(50), check(300)).await, None);
+        assert_eq!(running.load(Ordering::SeqCst), 1, "the first check goes on");
+        assert_eq!(run_exclusive(&slot, Duration::from_secs(10), check(10)).await, Some(10));
+        assert_eq!(most.load(Ordering::SeqCst), 1, "two checks ran at once");
     }
 }

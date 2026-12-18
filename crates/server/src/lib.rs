@@ -4,6 +4,7 @@
 pub mod config;
 pub mod holder;
 pub mod journal;
+pub mod repair_section;
 pub mod tools;
 
 use std::sync::{Arc, Mutex};
@@ -39,7 +40,9 @@ pub async fn router<B: SyncBackend + 'static>(
     holder: Arc<VaultHolder<B>>,
     journal: Journal,
 ) -> anyhow::Result<Router> {
-    let auth = Auth::new(config.auth_config(), verifier).await?;
+    let mut auth_config = config.auth_config();
+    auth_config.tokens_section = Some(Arc::new(repair_section::RepairSection::new(holder.clone(), journal.clone())));
+    let auth = Auth::new(auth_config, verifier).await?;
     let shared = Arc::new(Shared {
         holder,
         auth: auth.clone(),

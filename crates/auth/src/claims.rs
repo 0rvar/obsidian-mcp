@@ -62,6 +62,10 @@ pub(crate) struct AuthRequest {
 pub(crate) struct CsrfClaims {
     pub form: String,
     pub exp: u64,
+    /// The key of the `/tokens` session the form was shown to, for forms
+    /// that need one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 #[cfg(test)]

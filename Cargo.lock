@@ -1187,6 +1187,7 @@ dependencies = [
  "futures-util",
  "livesync-core",
  "livesync-couchdb",
+ "miniz_oxide",
  "obsidian-vault",
  "serde",
  "serde_json",

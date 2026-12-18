@@ -44,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
         tracing_subscriber::fmt().with_env_filter(filter).init();
     }
 
-    let verifier = Arc::new(CouchDbVerifier(config.vault_config()));
+    let verifier = Arc::new(CouchDbVerifier::new(config.vault_config()));
     let holder = Arc::new(VaultHolder::new(CouchDbConnector(config.vault_config())));
     let journal = Journal::open(&config.state_dir).context("opening the write journal")?;
     let app = router(&config, verifier, holder, journal.clone()).await.context("starting")?;

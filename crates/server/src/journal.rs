@@ -1,5 +1,6 @@
-//! `writes.jsonl`: one line per write through the tools, without note
-//! content, so a change made through the server can be traced afterwards.
+//! `writes.jsonl`: one line per write through the tools and per note repair
+//! attempt on the `/tokens` page, without note content, so a change made
+//! through the server can be traced afterwards.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -24,17 +25,29 @@ pub const QUEUE_LEN: usize = 1024;
 pub struct Entry {
     /// RFC 3339, UTC.
     pub time: String,
+    /// The grant the write came through; [`TOKENS_PAGE`] for the page.
     pub grant_id: String,
     pub tool: &'static str,
     /// `ok`, or `unconfirmed` when the vault could not tell whether the
-    /// write was saved.
+    /// write was saved. A repair can also be `skipped` or `failed`
+    /// (nothing written).
     pub outcome: &'static str,
     pub path: String,
     pub version_before: Option<String>,
     pub version_after: Option<String>,
     pub bytes_before: Option<usize>,
     pub bytes_after: Option<usize>,
+    /// The document revision a repair wrote or found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    /// Why a repair wrote nothing or could not be confirmed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
+
+/// `grant_id` of a repair started on the `/tokens` page, which signs in
+/// without a grant.
+pub const TOKENS_PAGE: &str = "tokens-page";
 
 /// Appends entries on a thread of its own, so requests never wait on disk.
 #[derive(Clone)]
@@ -154,6 +167,8 @@ mod tests {
             version_after: Some("bbbbbbbbbbbb".into()),
             bytes_before: Some(1),
             bytes_after: Some(2),
+            rev: None,
+            reason: None,
         }
     }
 

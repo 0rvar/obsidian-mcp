@@ -5,15 +5,18 @@
 //! server key) and carry the vault credentials themselves, so nothing secret
 //! is written to disk. The running process does hold credentials in memory
 //! (pending authorization codes, requests in flight). Authorization codes are
-//! opaque random values kept in memory only. The state file lists live grants
-//! only; a token whose grant is gone is refused.
+//! opaque random values kept in memory only, and so are the `/tokens` page's
+//! login sessions. The state file lists live grants only; a token whose grant
+//! is gone is refused.
 //!
 //! Endpoints (see [`Auth::router`]):
 //! - `/.well-known/oauth-protected-resource[/<resource path>]` and
 //!   `/.well-known/oauth-authorization-server`: discovery metadata.
 //! - `/authorize` (LAN only): consent page asking for the vault credentials.
 //! - `/token`: code exchange and refresh-token rotation.
-//! - `/tokens` (LAN only): list and revoke grants, mint static tokens.
+//! - `/tokens` (LAN only): after a login with the vault credentials, list and
+//!   revoke grants, mint static tokens, and use the server's
+//!   [`TokensSection`] if it has one.
 //!
 //! The router needs the peer address: serve it with
 //! `into_make_service_with_connect_info::<SocketAddr>()`. Requests without
@@ -28,6 +31,8 @@ mod lan;
 mod limit;
 mod metadata;
 mod seal;
+mod section;
+mod session;
 mod signin;
 mod state;
 mod token;
@@ -53,6 +58,9 @@ use url::Url;
 
 pub use bearer::{require_bearer, RequireBearerLayer};
 pub use claims::VaultCredentials;
+pub use section::{
+    ActResult, ItemAction, ItemOutcome, SectionAction, SectionItem, SectionView, Target, TokensSection, MAX_CARRIED_LEN,
+};
 pub use state::GrantKind;
 
 use claims::{CsrfClaims, TokenClaims};
@@ -81,6 +89,12 @@ pub(crate) const RATE_LOCKOUT: u64 = 600;
 /// Failed verifications from all addresses together, within `RATE_WINDOW`,
 /// that lock every address out for `RATE_LOCKOUT`.
 pub(crate) const RATE_GLOBAL_MAX_FAILURES: usize = 50;
+/// Longest a credential check may run. It holds the one-at-a-time slot
+/// until it ends or this runs out, whether or not its request is still
+/// waiting. Work a verifier leaves running past its own future (a key
+/// derivation on the blocking pool) is the verifier's to keep exclusive, as
+/// the server's does.
+pub(crate) const VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a login waits for another one's verification before it is told
 /// to try again. Verifications run one at a time.
 pub(crate) const VERIFY_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -203,6 +217,8 @@ pub struct AuthConfig {
     /// Its forms are accepted only from this origin, whatever
     /// `form_origins` holds.
     pub signin_origin: Option<Url>,
+    /// An extra section on the `/tokens` page, shown to a signed-in session.
+    pub tokens_section: Option<Arc<dyn TokensSection>>,
 }
 
 impl std::fmt::Debug for AuthConfig {
@@ -219,6 +235,7 @@ impl std::fmt::Debug for AuthConfig {
             .field("form_origins", &self.form_origins)
             .field("bearer_origins", &self.bearer_origins)
             .field("signin_origin", &self.signin_origin.as_ref().map(Url::as_str))
+            .field("tokens_section", &self.tokens_section.as_ref().map(|s| s.title()))
             .finish()
     }
 }
@@ -250,6 +267,7 @@ impl AuthConfig {
             form_origins,
             bearer_origins: vec!["https://claude.ai".into(), "https://claude.com".into()],
             signin_origin: None,
+            tokens_section: None,
         }
     }
 }
@@ -302,6 +320,12 @@ pub(crate) struct Inner {
     /// Held across limit check, verification and recording the result, so
     /// parallel attempts can't get past the limit together.
     pub verify_slot: Mutex<()>,
+    /// The `/tokens` page's login sessions.
+    pub sessions: std::sync::Mutex<session::Sessions>,
+    /// Whether the session cookie is marked `Secure`: the pages are served
+    /// over https.
+    pub secure_cookie: bool,
+    pub section: Option<Arc<dyn TokensSection>>,
     /// Added to the system clock; tests move time with it.
     pub clock_offset: AtomicU64,
     /// In tests the clock stands still at this time plus `clock_offset`, so
@@ -341,6 +365,7 @@ impl Auth {
             None => None,
             Some(u) => signin::SigninHost::new(u, &cfg.issuer)?,
         };
+        let secure_cookie = cfg.signin_origin.as_ref().unwrap_or(&cfg.issuer).scheme() == "https";
         let form_origins = match &signin {
             Some(s) => vec![s.origin.clone()],
             None => cfg.form_origins,
@@ -349,7 +374,7 @@ impl Auth {
         let store = tokio::task::spawn_blocking(move || Store::load(&state_dir))
             .await
             .map_err(|e| Error::StateFile(e.to_string()))??;
-        Ok(Self {
+        let auth = Self {
             inner: Arc::new(Inner {
                 issuer,
                 resource,
@@ -372,11 +397,16 @@ impl Auth {
                 codes: Mutex::new(codes::Codes::default()),
                 limiter: std::sync::Mutex::new(limit::Limiter::default()),
                 verify_slot: Mutex::new(()),
+                sessions: std::sync::Mutex::new(session::Sessions::default()),
+                secure_cookie,
+                section: cfg.tokens_section,
                 clock_offset: AtomicU64::new(0),
                 #[cfg(test)]
                 clock_base: system_secs(),
             }),
-        })
+        };
+        auth.sweep_sessions();
+        Ok(auth)
     }
 
     /// Discovery metadata, `/authorize`, `/token` and `/tokens`. Mount at the
@@ -388,6 +418,8 @@ impl Auth {
             .route("/authorize", get(authorize::get).post(authorize::post))
             .route("/authorize/{*rest}", any(not_found))
             .route("/tokens", get(tokens_page::get))
+            .route("/tokens/login", post(tokens_page::login))
+            .route("/tokens/logout", post(tokens_page::logout))
             .route("/tokens/static", post(tokens_page::mint))
             .route("/tokens/revoke", post(tokens_page::revoke))
             .route("/tokens/revoke-all", post(tokens_page::revoke_all))
@@ -401,9 +433,17 @@ impl Auth {
         if prm_path != "/.well-known/oauth-protected-resource" {
             public = public.route(&prm_path, get(metadata::protected_resource));
         }
+        // The section's form carries the list it showed, so it gets a larger
+        // body limit than every other form, on a router of its own (a limit
+        // set on the method router alone was not applied).
+        let section = Router::new()
+            .route("/tokens/section", post(tokens_page::section_action))
+            .route_layer(axum::middleware::from_fn_with_state(self.clone(), tokens_page::lan_guard))
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_CARRIED_LEN + MAX_FORM_BODY));
         let app = public
             .merge(lan_only)
             .layer(axum::extract::DefaultBodyLimit::max(MAX_FORM_BODY))
+            .merge(section)
             .with_state(self.clone());
         self.split_hosts(app)
     }
@@ -446,35 +486,75 @@ impl Auth {
     }
 
     pub(crate) fn csrf(&self, form: &str) -> String {
-        self.inner
-            .sealer
-            .seal(Purpose::Csrf, &CsrfClaims { form: form.into(), exp: self.now() + CSRF_TTL })
-            .expect("a CSRF payload is small")
+        self.csrf_for(form, None)
+    }
+
+    /// A CSRF field for `form`, bound to the session `session` names (its
+    /// key) when given: such a field is valid only with that session.
+    pub(crate) fn csrf_for(&self, form: &str, session: Option<&str>) -> String {
+        let claims = CsrfClaims { form: form.into(), exp: self.now() + CSRF_TTL, sid: session.map(str::to_string) };
+        self.inner.sealer.seal(Purpose::Csrf, &claims).expect("a CSRF payload is small")
     }
 
     pub(crate) fn check_csrf(&self, form: &str, token: Option<&str>) -> bool {
+        self.check_csrf_for(form, None, token)
+    }
+
+    pub(crate) fn check_csrf_for(&self, form: &str, session: Option<&str>, token: Option<&str>) -> bool {
         let Some(c) = token.and_then(|t| self.inner.sealer.open::<CsrfClaims>(Purpose::Csrf, t)) else {
             return false;
         };
-        c.form == form && self.now() < c.exp
+        c.form == form && self.now() < c.exp && c.sid.as_deref() == session
+    }
+
+    /// The live `/tokens` session the request's cookie names.
+    pub(crate) fn session(&self, headers: &axum::http::HeaderMap) -> Option<session::Current> {
+        let mut sessions = self.inner.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        session::cookie_ids(headers).iter().find_map(|id| sessions.get(id, self.now()))
+    }
+
+    /// Drops expired sessions every [`session::SESSION_SWEEP_INTERVAL`], so
+    /// their logins are wiped even when no request comes. Stops when the
+    /// last `Auth` is dropped.
+    fn sweep_sessions(&self) {
+        let inner = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(session::SESSION_SWEEP_INTERVAL).await;
+                let Some(inner) = inner.upgrade() else { return };
+                let auth = Auth { inner };
+                let now = auth.now();
+                auth.inner.sessions.lock().unwrap_or_else(|e| e.into_inner()).sweep(now);
+            }
+        });
     }
 
     /// Runs the verifier under the failed-login limit for `client`, the
     /// address the LAN guard established.
+    /// The check runs in a task of its own: a request that goes away mid-check
+    /// leaves it running to the end, holding the slot and counting a failure,
+    /// so dropping requests can neither overlap checks nor dodge the limit.
     pub(crate) async fn verify_limited(&self, creds: &VaultCredentials, client: IpAddr) -> Result<(), LoginError> {
+        let auth = self.clone();
+        let creds = creds.clone();
+        let check = tokio::spawn(async move { auth.verify_in_slot(&creds, client).await });
+        check.await.unwrap_or(Err(LoginError::Unavailable))
+    }
+
+    async fn verify_in_slot(&self, creds: &VaultCredentials, client: IpAddr) -> Result<(), LoginError> {
         let Ok(_slot) = tokio::time::timeout(VERIFY_QUEUE_WAIT, self.inner.verify_slot.lock()).await else {
             return Err(LoginError::Busy);
         };
         if self.inner.limiter.lock().unwrap().locked(client, self.now()) {
             return Err(LoginError::Locked);
         }
-        match self.inner.verifier.verify(creds).await {
-            Ok(()) => Ok(()),
-            Err(VerifyError::Rejected) => {
+        match tokio::time::timeout(VERIFY_TIMEOUT, self.inner.verifier.verify(creds)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(VerifyError::Rejected)) => {
                 self.inner.limiter.lock().unwrap().fail(client, self.now());
                 Err(LoginError::Rejected)
             }
-            Err(VerifyError::Unavailable) => Err(LoginError::Unavailable),
+            Ok(Err(VerifyError::Unavailable)) | Err(_) => Err(LoginError::Unavailable),
         }
     }
 

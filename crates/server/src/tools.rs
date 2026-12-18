@@ -420,6 +420,8 @@ impl<B: SyncBackend + 'static> ObsidianMcp<B> {
             version_after: after.0,
             bytes_before: before.1,
             bytes_after: after.1,
+            rev: None,
+            reason: None,
         });
     }
 

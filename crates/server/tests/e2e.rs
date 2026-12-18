@@ -127,7 +127,11 @@ async fn serve(setup: &Setup<'_>) -> Server {
 
 /// `serve` with more environment variables.
 async fn serve_with(setup: &Setup<'_>, extra: &[(&'static str, &str)]) -> Server {
-    let backend = seeded_backend().await;
+    serve_on(setup, extra, seeded_backend().await).await
+}
+
+/// `serve_with` over a given backend.
+async fn serve_on(setup: &Setup<'_>, extra: &[(&'static str, &str)], backend: MemoryBackend) -> Server {
     let dir = temp_dir("srv");
     let config = test_config(setup, extra, &dir);
     let holder = Arc::new(VaultHolder::new(MemoryConnector { backend: backend.clone() }));
@@ -900,4 +904,282 @@ async fn sign_in_through_a_separate_signin_origin() {
     assert_eq!(r.status(), StatusCode::FOUND);
     assert_eq!(r.headers()[LOCATION], "http://signin.test/tokens");
     assert_eq!(get("/tokens", SIGNIN_HOST).await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_tokens_page_signs_in_and_repairs_old_format_notes() {
+    let backend = seeded_backend().await;
+    let client = LiveSyncClient::new(backend.clone(), Some(PASSPHRASE)).await.unwrap();
+    for path in ["Old <one>.md", "Two.md", "Conflicted.md"] {
+        client.put_note(path, "old shape\n").await.unwrap();
+        let id = client.doc_id(path);
+        let mut doc = backend.document(&id).unwrap();
+        doc["type"] = "newnote".into();
+        doc["data"] = "".into();
+        doc["e_"] = true.into();
+        backend.replace_document(&id, doc);
+    }
+    backend.add_conflict(&client.doc_id("Conflicted.md"), "9-other");
+    let s = &serve_on(&DIRECT, &[], backend).await;
+    let hex = |p: &str| p.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+
+    let post = |path: &str, cookie: Option<&str>, body: String| {
+        let mut req = s
+            .http
+            .post(s.url(path))
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(ORIGIN, PUBLIC)
+            .header("sec-fetch-site", "same-origin");
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        req.body(body).send()
+    };
+    let page = move |cookie: String| async move {
+        s.http.get(s.url("/tokens")).header("cookie", cookie).send().await.unwrap().text().await.unwrap()
+    };
+    let section_csrf = |html: &str| {
+        let start = html.find("action=\"/tokens/section\"").unwrap();
+        extract(&html[start..], "csrf")
+    };
+
+    let login = s.http.get(s.url("/tokens")).send().await.unwrap().text().await.unwrap();
+    assert!(login.contains("action=\"/tokens/login\"") && !login.contains("Notes in the old format"));
+    let r = post(
+        "/tokens/login",
+        None,
+        form(&[("csrf", &extract(&login, "csrf")), ("username", USER), ("password", PASSWORD), ("passphrase", PASSPHRASE)]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+
+    // Viewing opens nothing; Load does.
+    for _ in 0..2 {
+        let html = page(cookie.clone()).await;
+        assert!(html.contains("The vault isn&#39;t open with this login.") && html.contains(">Load</button>"), "{html}");
+    }
+    let html = page(cookie.clone()).await;
+    let r = post("/tokens/section", Some(&cookie), form(&[("csrf", &section_csrf(&html)), ("action", "load"), ("all", "1")]))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    eventually("the old-format notes on /tokens", || {
+        let cookie = cookie.clone();
+        async move { page(cookie).await.contains("<td>Old &lt;one&gt;.md</td>") }
+    })
+    .await;
+    let html = page(cookie.clone()).await;
+    assert!(html.contains("<h2>Notes in the old format</h2>") && html.contains("3 notes are stored"), "{html}");
+    assert!(html.contains("Repair while your devices are synced and idle."));
+    // The conflicted note has no button, and "Repair all" counts the others.
+    assert!(html.contains("<td>Conflicted.md</td>") && html.contains("Resolve the conflict in Obsidian first."));
+    assert!(!html.contains(&hex("Conflicted.md")) && html.contains(&hex("Two.md")));
+    assert!(html.contains("Repair all 2 notes listed with a Repair button</label>"), "{html}");
+
+    let csrf = section_csrf(&html);
+    let r = post("/tokens/section", Some(&cookie), form(&[("csrf", &csrf), ("action", "repair"), ("item", &hex("Old <one>.md"))]))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(r.headers()[LOCATION], "/tokens");
+    let html = page(cookie.clone()).await;
+    assert!(html.contains("<li>Old &lt;one&gt;.md: repaired</li>"), "{html}");
+    assert!(html.contains("2 notes are stored") && !html.contains("<td>Old &lt;one&gt;.md</td>"), "{html}");
+
+    // "Repair all" needs its box ticked, and leaves the conflicted note.
+    post("/tokens/section", Some(&cookie), form(&[("csrf", &csrf), ("action", "repair"), ("all", "1")])).await.unwrap();
+    let html = page(cookie.clone()).await;
+    assert!(html.contains("Repair all: nothing done: tick the box to confirm"), "{html}");
+    assert!(html.contains("<td>Two.md</td>"));
+    post("/tokens/section", Some(&cookie), repair_all(&html)).await.unwrap();
+    let html = page(cookie.clone()).await;
+    assert!(html.contains("<li>Two.md: repaired</li>") && html.contains("1 note is stored"), "{html}");
+    assert!(html.contains("<td>Conflicted.md</td>"));
+
+    // Each attempt is in the journal, with the revision it wrote.
+    eventually("two repair lines in the journal", || async { s.journal().len() == 2 }).await;
+    let lines = s.journal();
+    for (line, path) in lines.iter().zip(["Old <one>.md", "Two.md"]) {
+        assert_eq!(line["tool"], "repair", "{line}");
+        assert_eq!(line["grant_id"], "tokens-page");
+        assert_eq!(line["outcome"], "ok");
+        assert_eq!(line["path"], path);
+        assert_eq!(line["version_before"], line["version_after"]);
+        assert!(line["rev"].as_str().is_some_and(|r| !r.is_empty()), "{line}");
+    }
+
+    // Without the cookie nothing runs.
+    let r = post("/tokens/section", None, form(&[("csrf", &csrf), ("action", "repair"), ("all", "1"), ("confirm", "1")]))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+}
+
+/// Signs in on `/tokens`, presses Load and waits for the old-format list;
+/// returns the session cookie.
+async fn tokens_loaded(s: &Server) -> String {
+    let login = s.http.get(s.url("/tokens")).send().await.unwrap().text().await.unwrap();
+    let r = tokens_post(
+        s,
+        "/tokens/login",
+        None,
+        form(&[("csrf", &extract(&login, "csrf")), ("username", USER), ("password", PASSWORD), ("passphrase", PASSPHRASE)]),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let html = tokens_page(s, &cookie).await;
+    tokens_post(s, "/tokens/section", Some(&cookie), form(&[("csrf", &section_csrf(&html)), ("action", "load"), ("all", "1")])).await;
+    eventually("the old-format list", || async { tokens_page(s, &cookie).await.contains("Repair all") }).await;
+    cookie
+}
+
+async fn tokens_post(s: &Server, path: &str, cookie: Option<&str>, body: String) -> reqwest::Response {
+    let mut req = s
+        .http
+        .post(s.url(path))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(ORIGIN, PUBLIC)
+        .header("sec-fetch-site", "same-origin");
+    if let Some(c) = cookie {
+        req = req.header("cookie", c);
+    }
+    req.body(body).send().await.unwrap()
+}
+
+async fn tokens_page(s: &Server, cookie: &str) -> String {
+    s.http.get(s.url("/tokens")).header("cookie", cookie).send().await.unwrap().text().await.unwrap()
+}
+
+fn section_csrf(html: &str) -> String {
+    let start = html.find("action=\"/tokens/section\"").unwrap();
+    extract(&html[start..], "csrf")
+}
+
+/// A backend holding `paths` as notes in the old writer's shape.
+async fn legacy_backend(paths: &[&str]) -> MemoryBackend {
+    let backend = seeded_backend().await;
+    let client = LiveSyncClient::new(backend.clone(), Some(PASSPHRASE)).await.unwrap();
+    for path in paths {
+        client.put_note(path, "old shape\n").await.unwrap();
+        let id = client.doc_id(path);
+        let mut doc = backend.document(&id).unwrap();
+        doc["type"] = "newnote".into();
+        doc["data"] = "".into();
+        doc["e_"] = true.into();
+        backend.replace_document(&id, doc);
+    }
+    backend
+}
+
+/// The "Repair all" form on `html`, ticked, with the set it carries.
+fn repair_all(html: &str) -> String {
+    let button = html.find("Repair all</button>").unwrap_or_else(|| panic!("no Repair all in {html}"));
+    let start = html[..button].rfind("<form").unwrap();
+    let f = &html[start..];
+    form(&[("csrf", &extract(f, "csrf")), ("carried", &extract(f, "carried")), ("action", "repair"), ("all", "1"), ("confirm", "1")])
+}
+
+#[tokio::test]
+async fn repair_all_stops_at_a_repair_it_cannot_confirm() {
+    let backend = legacy_backend(&["A.md", "B.md", "C.md"]).await;
+    let s = &serve_on(&DIRECT, &[], backend.clone()).await;
+    let cookie = tokens_loaded(s).await;
+    let html = tokens_page(s, &cookie).await;
+    backend.tamper_next_put(|doc| doc["size"] = 123.into());
+    tokens_post(s, "/tokens/section", Some(&cookie), repair_all(&html)).await;
+    let html = tokens_page(s, &cookie).await;
+    assert!(html.contains("A.md: not confirmed:"), "{html}");
+    assert!(html.contains("Repair all: stopped here; 2 notes were left untouched"), "{html}");
+    assert!(!html.contains("B.md: ") && !html.contains("C.md: "));
+    eventually("one journal line", || async { s.journal().len() == 1 }).await;
+    assert_eq!(s.journal()[0]["outcome"], "unconfirmed");
+}
+
+#[tokio::test]
+async fn repair_all_finishes_when_the_browser_goes_away() {
+    let backend = legacy_backend(&["A.md", "B.md"]).await;
+    let s = &serve_on(&DIRECT, &[], backend.clone()).await;
+    let cookie = tokens_loaded(s).await;
+    let html = tokens_page(s, &cookie).await;
+    backend.hold_next_put();
+    let body = repair_all(&html);
+    let gone = tokio::time::timeout(Duration::from_millis(500), tokens_post(s, "/tokens/section", Some(&cookie), body)).await;
+    assert!(gone.is_err(), "the repair should still be waiting on the held write");
+    while !backend.put_held() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    backend.release_put();
+    eventually("both repairs in the journal", || async { s.journal().len() == 2 }).await;
+    assert!(s.journal().iter().all(|l| l["outcome"] == "ok"), "{:?}", s.journal());
+}
+
+#[tokio::test]
+async fn a_login_the_vault_refuses_during_a_repair_ends_the_session() {
+    let backend = legacy_backend(&["A.md", "B.md"]).await;
+    let s = &serve_on(&DIRECT, &[], backend.clone()).await;
+    let cookie = tokens_loaded(s).await;
+    let html = tokens_page(s, &cookie).await;
+    backend.set_unauthorized(true);
+    let r = tokens_post(s, "/tokens/section", Some(&cookie), repair_all(&html)).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(r.text().await.unwrap().contains("no longer accepts"));
+    let html = tokens_page(s, &cookie).await;
+    assert!(html.contains("action=\"/tokens/login\""), "{html}");
+    // The refusal can reach the feed before the first write, so the journal
+    // holds at most one failed attempt.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let lines = s.journal();
+    assert!(lines.len() <= 1 && lines.iter().all(|l| l["outcome"] == "failed"), "{lines:?}");
+}
+
+/// Gives `path` the old writer's shape again after `client` wrote it.
+fn make_legacy(backend: &MemoryBackend, client: &LiveSyncClient<MemoryBackend>, path: &str) {
+    let id = client.doc_id(path);
+    let mut doc = backend.document(&id).unwrap();
+    doc["type"] = "newnote".into();
+    doc["data"] = "".into();
+    doc["e_"] = true.into();
+    backend.replace_document(&id, doc);
+}
+
+#[tokio::test]
+async fn repair_all_keeps_to_the_notes_the_page_showed() {
+    let backend = legacy_backend(&["A.md", "B.md"]).await;
+    let s = &serve_on(&DIRECT, &[], backend.clone()).await;
+    let cookie = tokens_loaded(s).await;
+    let shown = tokens_page(s, &cookie).await;
+    assert!(shown.contains("Repair all 2 notes"), "{shown}");
+
+    // After the page was shown, B changes and C appears, both old-format.
+    let client = LiveSyncClient::new(backend.clone(), Some(PASSPHRASE)).await.unwrap();
+    client.put_note("B.md", "changed\n").await.unwrap();
+    make_legacy(&backend, &client, "B.md");
+    client.put_note("C.md", "new\n").await.unwrap();
+    make_legacy(&backend, &client, "C.md");
+    let token = s.sign_in(None).await;
+    eventually("the mirror has both changes", || async {
+        let b = s.call(&token, V1, "read", json!({ "path": "B.md" })).await;
+        let c = s.call(&token, V1, "read", json!({ "path": "C.md" })).await;
+        b["structuredContent"]["content"] == "changed" && c["structuredContent"]["content"] == "new"
+    })
+    .await;
+
+    tokens_post(s, "/tokens/section", Some(&cookie), repair_all(&shown)).await;
+    let html = tokens_page(s, &cookie).await;
+    assert!(html.contains("<li>A.md: repaired</li>"), "{html}");
+    assert!(html.contains("B.md: skipped: it changed after the page was shown"), "{html}");
+    assert!(!html.contains("C.md: "), "{html}");
+    assert!(html.contains("Repair all: 1 note in the old format appeared after the page was shown and was not included"), "{html}");
+    assert!(html.contains("<td>B.md</td>") && html.contains("<td>C.md</td>"));
+    eventually("one journal line", || async { s.journal().len() == 1 }).await;
+
+    // Without the shown set, nothing is repaired.
+    let html = tokens_page(s, &cookie).await;
+    let body = form(&[("csrf", &section_csrf(&html)), ("action", "repair"), ("all", "1"), ("confirm", "1")]);
+    tokens_post(s, "/tokens/section", Some(&cookie), body).await;
+    let html = tokens_page(s, &cookie).await;
+    assert!(html.contains("Repair all: nothing done: reload the page"), "{html}");
 }

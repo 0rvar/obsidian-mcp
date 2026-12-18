@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::{
@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
+use crate::session::{MAX_SESSIONS, SESSION_SWEEP_INTERVAL, SESSION_TTL};
 use crate::*;
 
 const CLIENT: &str = "https://claude.ai/oauth/mcp-oauth-client-metadata";
@@ -65,6 +66,8 @@ struct T {
     fake: Arc<Fake>,
     app: Router,
     dir: PathBuf,
+    /// The `/tokens` session cookie, sent with every request once set.
+    cookie: std::sync::Mutex<Option<String>>,
 }
 
 impl Drop for T {
@@ -118,7 +121,7 @@ async fn setup() -> T {
     let dir = std::env::temp_dir().join(format!("obsidian-auth-test-{}", random_id()));
     let fake = Arc::new(Fake::default());
     let auth = Auth::new(config(&dir), fake.clone()).await.unwrap();
-    T { app: app_for(&auth), auth, fake, dir }
+    T { app: app_for(&auth), auth, fake, dir, cookie: Default::default() }
 }
 
 fn form(pairs: &[(&str, &str)]) -> String {
@@ -162,8 +165,38 @@ impl T {
         self.auth.inner.clock_offset.fetch_add(secs, Ordering::Relaxed);
     }
 
-    async fn send(&self, req: Request<Body>, peer: Option<&str>) -> Resp {
+    async fn send(&self, mut req: Request<Body>, peer: Option<&str>) -> Resp {
+        if let Some(c) = self.cookie.lock().unwrap().clone() {
+            if !req.headers().contains_key(header::COOKIE) {
+                req.headers_mut().insert(header::COOKIE, c.parse().unwrap());
+            }
+        }
         send_to(self.app.clone(), req, peer).await
+    }
+
+    /// Posts the /tokens login form with alice's login and `password`, and
+    /// keeps the session cookie it sets.
+    async fn tokens_login(&self, password: &str) -> Resp {
+        // Fetched without the current session, which would show the list.
+        let req = Request::get("/tokens").header(header::COOKIE, "other=1").body(Body::empty()).unwrap();
+        let page = self.send(req, Some(LAN)).await;
+        let body = form(&[("csrf", &extract(&page.body, "csrf")), ("username", "alice"), ("password", password), ("passphrase", PP)]);
+        let r = self.post_form("/tokens/login", body, LAN).await;
+        self.keep_cookie(&r);
+        r
+    }
+
+    /// Signs in on /tokens; later requests carry the session.
+    async fn sign_in_tokens(&self) {
+        let r = self.tokens_login(PW).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    }
+
+    fn keep_cookie(&self, r: &Resp) {
+        if let Some(v) = r.headers.get(header::SET_COOKIE) {
+            let pair = v.to_str().unwrap().split(';').next().unwrap().to_string();
+            *self.cookie.lock().unwrap() = (!pair.ends_with('=')).then_some(pair);
+        }
     }
 
     async fn get(&self, uri: &str, peer: &str) -> Resp {
@@ -394,7 +427,7 @@ async fn state_file_has_no_secrets_and_survives_restart() {
     }
     let fake = Arc::new(Fake::default());
     let again = Auth::new(config(&t.dir), fake.clone()).await.unwrap();
-    let t2 = T { app: app_for(&again), auth: again, fake, dir: t.dir.join("unused") };
+    let t2 = T { app: app_for(&again), auth: again, fake, dir: t.dir.join("unused"), cookie: Default::default() };
     assert_eq!(t2.call_mcp(Some(&access)).await.status, StatusCode::OK);
 }
 
@@ -440,17 +473,9 @@ async fn rate_limit() {
     }
     let r = t.submit_consent(&page, "alice", PW, PP).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
-    // Also on the static-token form, since the limit is global.
-    let tokens = t.get("/tokens", LAN).await;
-    let body = form(&[
-        ("csrf", &extract(&tokens.body, "csrf").to_string()),
-        ("label", "x"),
-        ("username", "alice"),
-        ("password", PW),
-        ("passphrase", PP),
-    ]);
-    // The first csrf on the page belongs to the mint form when no grants exist.
-    assert_eq!(t.post_form("/tokens/static", body, LAN).await.status, StatusCode::TOO_MANY_REQUESTS);
+    // Also on the /tokens login: the limit is per address, across forms.
+    assert_eq!(t.tokens_login(PW).await.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(t.cookie.lock().unwrap().is_none());
     t.advance(601);
     let (page, _) = t.consent().await;
     assert_eq!(t.submit_consent(&page, "alice", PW, PP).await.status, StatusCode::SEE_OTHER);
@@ -674,6 +699,7 @@ async fn revocation() {
     let (a1, _) = t.login().await;
     let (a2, _) = t.login().await;
     let (a3, _) = t.login().await;
+    t.sign_in_tokens().await;
     let page = t.get("/tokens", LAN).await;
     assert_eq!(page.status, StatusCode::OK);
     assert_eq!(page.headers[header::X_FRAME_OPTIONS], "DENY");
@@ -716,15 +742,15 @@ async fn futures_statuses(t: &T, tokens: &[&str]) -> Vec<StatusCode> {
 #[tokio::test]
 async fn static_tokens() {
     let t = setup().await;
-    let page = t.get("/tokens", LAN).await;
-    let mint = |csrf: &str, pw: &str| {
-        form(&[("csrf", csrf), ("label", "laptop <script>"), ("username", "alice"), ("password", pw), ("passphrase", PP)])
-    };
-    let csrf = extract(&page.body, "csrf");
-    let r = t.post_form("/tokens/static", mint(&csrf, "wrong"), LAN).await;
+    let r = t.tokens_login("wrong").await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(t.grant_count(), 0);
-    let r = t.post_form("/tokens/static", mint(&csrf, PW), LAN).await;
+    assert!(r.body.contains("did not accept") && !r.headers.contains_key(header::SET_COOKIE));
+    t.sign_in_tokens().await;
+    let page = t.get("/tokens", LAN).await;
+    // The form asks for a label only; the token carries the session's login.
+    assert!(!page.body.contains("name=\"password\""), "{}", page.body);
+    let csrf = extract(&page.body, "csrf");
+    let r = t.post_form("/tokens/static", form(&[("csrf", &csrf), ("label", "laptop <script>")]), LAN).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.body.contains("laptop &lt;script&gt;") && !r.body.contains("laptop <script>"));
     let start = r.body.find("<p class=\"token\">").unwrap() + "<p class=\"token\">".len();
@@ -736,7 +762,8 @@ async fn static_tokens() {
     t.advance(400 * 86_400);
     assert_eq!(t.call_mcp(Some(token)).await.status, StatusCode::OK);
     assert_invalid_grant(&t.refresh(token).await);
-    // The list never shows it again.
+    // The list never shows it again. (The session from before has expired.)
+    t.sign_in_tokens().await;
     let page = t.get("/tokens", LAN).await;
     assert!(page.body.contains("Static") && !page.body.contains(token));
     let id = extract(&page.body, "id");
@@ -834,6 +861,7 @@ async fn failed_save_keeps_revoked_grants() {
     let t = setup().await;
     let (a1, _) = t.login().await;
     let (a2, _) = t.login().await;
+    t.sign_in_tokens().await;
     let page = t.get("/tokens", LAN).await;
     let csrf = extract(&page.body, "csrf");
     let id = extract(&page.body, "id");
@@ -865,10 +893,11 @@ async fn failed_save_keeps_revoked_grants() {
 #[tokio::test]
 async fn failed_save_shows_no_static_token() {
     let t = setup().await;
+    t.sign_in_tokens().await;
     let page = t.get("/tokens", LAN).await;
     let csrf = extract(&page.body, "csrf");
     t.auth.inner.writer.fail.store(true, Ordering::Relaxed);
-    let body = form(&[("csrf", &csrf), ("label", "cli"), ("username", "alice"), ("password", PW), ("passphrase", PP)]);
+    let body = form(&[("csrf", &csrf), ("label", "cli")]);
     let r = t.post_form("/tokens/static", body, LAN).await;
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!r.body.contains("class=\"token\""));
@@ -924,10 +953,33 @@ async fn busy_when_another_verification_hangs() {
     let r = t.post_form("/authorize", post("alice"), LAN).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(r.body.contains("Another sign-in is being checked"));
+    // Giving up on the request doesn't free the slot: the check owns it
+    // until it ends, which a hung check does at VERIFY_TIMEOUT.
     stuck.abort();
     let _ = stuck.await;
+    assert_eq!(t.fake.active.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(VERIFY_TIMEOUT).await;
     let r = t.post_form("/authorize", post("alice"), LAN).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn a_password_check_runs_to_the_end_when_its_request_goes_away() {
+    let t = setup().await;
+    let page = t.get("/tokens", LAN).await;
+    let slow = form(&[("csrf", &extract(&page.body, "csrf")), ("username", "slow"), ("password", "x"), ("passphrase", PP)]);
+    for _ in 0..5 {
+        let gone = tokio::time::timeout(std::time::Duration::from_millis(5), t.post_form("/tokens/login", slow.clone(), LAN)).await;
+        assert!(gone.is_err(), "the request should still be waiting");
+    }
+    // Each check finishes and is counted, one at a time.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while (t.fake.calls.load(Ordering::SeqCst) < 5 || t.fake.active.load(Ordering::SeqCst) > 0) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(t.fake.active.load(Ordering::SeqCst), 0, "a check was cut short");
+    assert_eq!(t.fake.max_active.load(Ordering::SeqCst), 1);
+    assert_eq!(t.tokens_login(PW).await.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[cfg(unix)]
@@ -968,7 +1020,7 @@ async fn lan_only_routes_behind_proxy() {
     cfg.trusted_proxies = vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()];
     let fake = Arc::new(Fake::default());
     let auth = Auth::new(cfg, fake.clone()).await.unwrap();
-    let t = T { app: app_for(&auth), auth, fake, dir };
+    let t = T { app: app_for(&auth), auth, fake, dir, cookie: Default::default() };
     assert_eq!(t.send(via_proxy(Some("10.20.20.5")), Some("127.0.0.1:9")).await.status, StatusCode::OK);
     assert_eq!(t.send(via_proxy(Some("10.20.20.5")), Some("[::1]:9")).await.status, StatusCode::OK);
     assert_eq!(t.send(via_proxy(Some("203.0.113.9")), Some("127.0.0.1:9")).await.status, StatusCode::FORBIDDEN);
@@ -990,7 +1042,7 @@ async fn codes_are_opaque_and_live_in_memory() {
     // A restarted server (same key, same state directory) doesn't know it.
     let fake = Arc::new(Fake::default());
     let again = Auth::new(config(&t.dir), fake.clone()).await.unwrap();
-    let t2 = T { app: app_for(&again), auth: again, fake, dir: t.dir.join("unused") };
+    let t2 = T { app: app_for(&again), auth: again, fake, dir: t.dir.join("unused"), cookie: Default::default() };
     assert_invalid_grant(&t2.exchange(&code, &verifier).await);
     // The issuing server does, once.
     assert_eq!(t.exchange(&code, &verifier).await.status, StatusCode::OK);
@@ -1035,14 +1087,8 @@ async fn overlong_credentials_are_refused_before_verification() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.body.contains("at most 1024 bytes"), "{}", r.body);
     let tokens = t.get("/tokens", LAN).await;
-    let body = form(&[
-        ("csrf", &extract(&tokens.body, "csrf")),
-        ("label", "x"),
-        ("username", "alice"),
-        ("password", PW),
-        ("passphrase", &long),
-    ]);
-    assert_eq!(t.post_form("/tokens/static", body, LAN).await.status, StatusCode::BAD_REQUEST);
+    let body = form(&[("csrf", &extract(&tokens.body, "csrf")), ("username", "alice"), ("password", PW), ("passphrase", &long)]);
+    assert_eq!(t.post_form("/tokens/login", body, LAN).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(t.fake.calls.load(Ordering::SeqCst), 0);
     // At the limit, every field full, the tokens still fit.
     let max = "y".repeat(MAX_CREDENTIAL_LEN);
@@ -1351,7 +1397,7 @@ async fn setup_split() -> T {
     let mut cfg = config(&dir);
     cfg.signin_origin = Some(SIGNIN.parse().unwrap());
     let auth = Auth::new(cfg, fake.clone()).await.unwrap();
-    T { app: auth.split_hosts(app_for(&auth)), auth, fake, dir }
+    T { app: auth.split_hosts(app_for(&auth)), auth, fake, dir, cookie: Default::default() }
 }
 
 fn on_host(mut req: Request<Body>, host: &str) -> Request<Body> {
@@ -1532,6 +1578,10 @@ async fn sign_in_on_the_signin_host_gives_a_code_the_public_token_endpoint_accep
     assert_eq!(t.send(req, Some(PUBLIC)).await.status, StatusCode::OK);
 
     // The token page works on the sign-in host, with its own origin.
+    let login = t.get_on("/tokens", SIGNIN_HOST, LAN).await;
+    let r = t.send(signin_post("/tokens/login", login_form(&login.body)), Some(LAN)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    t.keep_cookie(&r);
     let list = t.get_on("/tokens", SIGNIN_HOST, LAN).await;
     assert_eq!(list.status, StatusCode::OK);
     let r = t.send(signin_post("/tokens/revoke-all", form(&[("csrf", &revoke_all_csrf(&list.body))])), Some(LAN)).await;
@@ -1562,18 +1612,11 @@ async fn signin_forms_need_exactly_the_signin_origin() {
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{origins:?} {site:?}");
         }
     }
-    let list = t.get_on("/tokens", SIGNIN_HOST, LAN).await;
-    let mint = list.body.find("/tokens/static").unwrap();
-    let mint_body = form(&[
-        ("csrf", &extract(&list.body[mint..], "csrf")),
-        ("label", "cli"),
-        ("username", "alice"),
-        ("password", PW),
-        ("passphrase", PP),
-    ]);
-    let r = t.send(on_host(browser_post("/tokens/static", mint_body.clone()), SIGNIN_HOST), Some(LAN)).await;
+    let login = t.get_on("/tokens", SIGNIN_HOST, LAN).await;
+    let login_body = login_form(&login.body);
+    let r = t.send(on_host(browser_post("/tokens/login", login_body.clone()), SIGNIN_HOST), Some(LAN)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
-    let mut no_origin = on_host(browser_post("/tokens/static", mint_body.clone()), SIGNIN_HOST);
+    let mut no_origin = on_host(browser_post("/tokens/login", login_body.clone()), SIGNIN_HOST);
     no_origin.headers_mut().remove(header::ORIGIN);
     no_origin.headers_mut().remove("sec-fetch-site");
     assert_eq!(t.send(no_origin, Some(LAN)).await.status, StatusCode::FORBIDDEN);
@@ -1581,10 +1624,10 @@ async fn signin_forms_need_exactly_the_signin_origin() {
 
     // The same forms with the sign-in origin, as a browser on the plain-HTTP
     // page sends them (no Sec-Fetch-Site there).
-    let mut ok = signin_post("/tokens/static", mint_body);
+    let mut ok = signin_post("/tokens/login", login_body);
     ok.headers_mut().remove("sec-fetch-site");
     let r = t.send(ok, Some(LAN)).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     let mut ok = signin_post("/authorize", body);
     ok.headers_mut().remove("sec-fetch-site");
     assert_eq!(t.send(ok, Some(LAN)).await.status, StatusCode::SEE_OTHER);
@@ -1711,17 +1754,9 @@ async fn signin_origin_must_not_share_the_public_host() {
         let r = send_to(app.clone(), req, Some(LAN)).await;
         assert!(r.json()["error"].is_string(), "{host:?} /token: {} {}", r.status, r.body);
     }
-    let list = send_to(app.clone(), Request::get("/tokens").body(Body::empty()).unwrap(), Some(LAN)).await;
-    let mint = list.body.find("/tokens/static").unwrap();
-    let body = form(&[
-        ("csrf", &extract(&list.body[mint..], "csrf")),
-        ("label", "cli"),
-        ("username", "alice"),
-        ("password", PW),
-        ("passphrase", PP),
-    ]);
-    let r = send_to(app, browser_post("/tokens/static", body), Some(LAN)).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let login = send_to(app.clone(), Request::get("/tokens").body(Body::empty()).unwrap(), Some(LAN)).await;
+    let r = send_to(app, browser_post("/tokens/login", login_form(&login.body)), Some(LAN)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1738,7 +1773,487 @@ async fn form_origins_follow_the_signin_origin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The /tokens login form filled in with alice's login.
+fn login_form(login_page: &str) -> String {
+    form(&[("csrf", &extract(login_page, "csrf")), ("username", "alice"), ("password", PW), ("passphrase", PP)])
+}
+
 fn revoke_all_csrf(tokens_page: &str) -> String {
     let start = tokens_page.find("/tokens/revoke-all").unwrap();
     extract(&tokens_page[start..], "csrf")
+}
+
+async fn setup_cfg(edit: impl FnOnce(&mut AuthConfig)) -> T {
+    let dir = std::env::temp_dir().join(format!("obsidian-auth-test-{}", random_id()));
+    let fake = Arc::new(Fake::default());
+    let mut cfg = config(&dir);
+    edit(&mut cfg);
+    let auth = Auth::new(cfg, fake.clone()).await.unwrap();
+    T { app: auth.split_hosts(app_for(&auth)), auth, fake, dir, cookie: Default::default() }
+}
+
+/// The CSRF field of the form posting to `action` on `page`.
+fn csrf_of(page: &str, action: &str) -> String {
+    let start = page.find(&format!("action=\"{action}\"")).unwrap_or_else(|| panic!("no {action} form in {page}"));
+    extract(&page[start..], "csrf")
+}
+
+const SESSION_POSTS: [&str; 5] = ["/tokens/static", "/tokens/revoke", "/tokens/revoke-all", "/tokens/section", "/tokens/logout"];
+
+#[tokio::test]
+async fn without_a_session_tokens_shows_only_the_login_form() {
+    let t = setup_cfg(|c| c.tokens_section = Some(Arc::new(FakeSection::default()))).await;
+    let (_access, _) = t.login().await;
+    let page = t.get("/tokens", LAN).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("action=\"/tokens/login\""));
+    for absent in ["Active tokens", "/tokens/revoke", "/tokens/static", "/tokens/section", "Old notes", "/tokens/logout"] {
+        assert!(!page.body.contains(absent), "{absent} in {}", page.body);
+    }
+    // Every action is refused: with no cookie, an unknown one, or one in a
+    // malformed form; whatever CSRF field it brings.
+    let some_key = "x".repeat(43);
+    for cookie in [None, Some(format!("tokens_session={}", "A".repeat(43))), Some("tokens_session=junk".into())] {
+        for uri in SESSION_POSTS.into_iter().filter(|u| *u != "/tokens/logout") {
+            for csrf in [t.auth.csrf(&uri[8..]), t.auth.csrf_for(&uri[8..], Some(&some_key))] {
+                let mut req = browser_post(uri, form(&[("csrf", &csrf), ("id", "x"), ("label", "l"), ("action", "fix"), ("all", "1")]));
+                if let Some(c) = &cookie {
+                    req.headers_mut().insert(header::COOKIE, c.parse().unwrap());
+                }
+                let r = t.send(req, Some(LAN)).await;
+                assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri} {cookie:?}");
+                assert!(r.body.contains("Not signed in"), "{uri}: {}", r.body);
+            }
+        }
+    }
+    assert_eq!(t.grant_count(), 1);
+    assert_eq!(t.fake.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn wrong_logins_start_no_session_and_count_towards_the_limit() {
+    let t = setup().await;
+    for _ in 0..5 {
+        let r = t.tokens_login("wrong").await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        assert!(!r.headers.contains_key(header::SET_COOKIE));
+    }
+    assert_eq!(t.tokens_login(PW).await.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(t.cookie.lock().unwrap().is_none());
+    assert_eq!(t.auth.inner.sessions.lock().unwrap().len(), 0);
+    t.advance(601);
+    t.sign_in_tokens().await;
+    // A login form sent from elsewhere, or without its CSRF field, is refused
+    // before the vault is asked.
+    let calls = t.fake.calls.load(Ordering::SeqCst);
+    let body = form(&[("username", "alice"), ("password", PW), ("passphrase", PP)]);
+    assert_eq!(t.post_form("/tokens/login", body, LAN).await.status, StatusCode::FORBIDDEN);
+    let page = t.get("/tokens/x", LAN).await;
+    assert_eq!(page.status, StatusCode::NOT_FOUND);
+    let mut req = browser_post("/tokens/login", login_form(&t.send(Request::get("/tokens").header(header::COOKIE, "x=y").body(Body::empty()).unwrap(), Some(LAN)).await.body));
+    req.headers_mut().insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+    assert_eq!(t.send(req, Some(LAN)).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(t.post_form("/tokens/login", String::new(), PUBLIC).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(t.fake.calls.load(Ordering::SeqCst), calls);
+}
+
+#[tokio::test]
+async fn the_session_cookie_has_the_right_attributes() {
+    // https sign-in origin (the issuer): Secure.
+    let t = setup().await;
+    let r = t.tokens_login(PW).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.headers[header::LOCATION], "/tokens");
+    let cookie = r.headers[header::SET_COOKIE].to_str().unwrap().to_string();
+    let id = cookie.strip_prefix("tokens_session=").unwrap().split(';').next().unwrap();
+    assert_eq!(id.len(), 43);
+    assert!(cookie.ends_with("; Path=/tokens; Max-Age=900; HttpOnly; SameSite=Strict; Secure"), "{cookie}");
+    let page = t.get("/tokens", LAN).await;
+    assert!(page.body.contains("Active tokens") && page.body.contains("action=\"/tokens/logout\""));
+
+    // http sign-in origin: not Secure.
+    let t = setup_split().await;
+    let login = t.get_on("/tokens", SIGNIN_HOST, LAN).await;
+    let r = t.send(signin_post("/tokens/login", login_form(&login.body)), Some(LAN)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let cookie = r.headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(cookie.ends_with("; Path=/tokens; Max-Age=900; HttpOnly; SameSite=Strict"), "{cookie}");
+}
+
+#[tokio::test]
+async fn mint_and_revoke_need_no_credentials_in_the_form() {
+    let t = setup().await;
+    let (access, _) = t.login().await;
+    t.sign_in_tokens().await;
+    let calls = t.fake.calls.load(Ordering::SeqCst);
+    let page = t.get("/tokens", LAN).await;
+    let r = t.post_form("/tokens/static", form(&[("csrf", &csrf_of(&page.body, "/tokens/static")), ("label", "cli")]), LAN).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let start = r.body.find("<p class=\"token\">").unwrap() + "<p class=\"token\">".len();
+    let token = r.body[start..start + r.body[start..].find('<').unwrap()].to_string();
+    let ok = t.call_mcp(Some(&token)).await;
+    assert!(ok.body.starts_with("alice "), "{}", ok.body);
+    assert_eq!(t.fake.calls.load(Ordering::SeqCst), calls, "minting asked the vault again");
+    let page = t.get("/tokens", LAN).await;
+    let r = t.post_form("/tokens/revoke-all", form(&[("csrf", &csrf_of(&page.body, "/tokens/revoke-all"))]), LAN).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(t.call_mcp(Some(&access)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(t.call_mcp(Some(&token)).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_session_lasts_fifteen_minutes_from_login() {
+    let t = setup().await;
+    t.login().await;
+    t.sign_in_tokens().await;
+    t.advance(SESSION_TTL - 1);
+    let page = t.get("/tokens", LAN).await;
+    assert!(page.body.contains("Active tokens"));
+    let csrf = csrf_of(&page.body, "/tokens/revoke-all");
+    t.advance(1);
+    let page = t.get("/tokens", LAN).await;
+    assert!(page.body.contains("action=\"/tokens/login\"") && !page.body.contains("Active tokens"));
+    assert_eq!(page.headers[header::SET_COOKIE].to_str().unwrap(), "tokens_session=; Path=/tokens; Max-Age=0; HttpOnly; SameSite=Strict; Secure");
+    let r = t.post_form("/tokens/revoke-all", form(&[("csrf", &csrf)]), LAN).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(t.grant_count(), 1);
+}
+
+#[tokio::test]
+async fn sign_out_ends_the_session() {
+    let t = setup().await;
+    t.login().await;
+    t.sign_in_tokens().await;
+    let old = t.cookie.lock().unwrap().clone().unwrap();
+    let page = t.get("/tokens", LAN).await;
+    let revoke_all = csrf_of(&page.body, "/tokens/revoke-all");
+    let r = t.post_form("/tokens/logout", form(&[("csrf", &csrf_of(&page.body, "/tokens/logout"))]), LAN).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert!(r.headers[header::SET_COOKIE].to_str().unwrap().starts_with("tokens_session=; Path=/tokens; Max-Age=0;"));
+    assert_eq!(t.auth.inner.sessions.lock().unwrap().len(), 0);
+    // The old cookie and the old page's forms are dead.
+    let mut req = browser_post("/tokens/revoke-all", form(&[("csrf", &revoke_all)]));
+    req.headers_mut().insert(header::COOKIE, old.parse().unwrap());
+    assert_eq!(t.send(req, Some(LAN)).await.status, StatusCode::FORBIDDEN);
+    let page = t.send(Request::get("/tokens").header(header::COOKIE, old).body(Body::empty()).unwrap(), Some(LAN)).await;
+    assert!(page.body.contains("action=\"/tokens/login\""));
+    assert_eq!(t.grant_count(), 1);
+    // Signing out again without a session just clears the cookie.
+    let r = t.post_form("/tokens/logout", String::new(), LAN).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn at_most_eight_sessions_live_and_the_oldest_goes() {
+    let t = setup().await;
+    let mut cookies = Vec::new();
+    for _ in 0..MAX_SESSIONS + 1 {
+        t.sign_in_tokens().await;
+        cookies.push(t.cookie.lock().unwrap().take().unwrap());
+        t.advance(1);
+    }
+    assert_eq!(t.auth.inner.sessions.lock().unwrap().len(), MAX_SESSIONS);
+    let page = |c: &str| t.send(Request::get("/tokens").header(header::COOKIE, c).body(Body::empty()).unwrap(), Some(LAN));
+    assert!(page(&cookies[0]).await.body.contains("action=\"/tokens/login\""));
+    for c in &cookies[1..] {
+        assert!(page(c).await.body.contains("Active tokens"));
+    }
+}
+
+#[tokio::test]
+async fn the_session_cookie_counts_for_nothing_on_authorize() {
+    let t = setup().await;
+    t.sign_in_tokens().await;
+    let calls = t.fake.calls.load(Ordering::SeqCst);
+    // The consent page still asks for the login, and a consent without it
+    // gets no code, cookie or not.
+    let (page, _) = t.consent().await;
+    assert!(page.body.contains("name=\"password\""));
+    let body = form(&[
+        ("authreq", &extract(&page.body, "authreq")),
+        ("csrf", &extract(&page.body, "csrf")),
+        ("decision", "approve"),
+    ]);
+    let r = t.post_form("/authorize", body, LAN).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(!r.headers.contains_key(header::LOCATION));
+    assert_eq!(t.fake.calls.load(Ordering::SeqCst), calls);
+}
+
+#[tokio::test]
+async fn forms_are_bound_to_their_session() {
+    let t = setup().await;
+    t.login().await;
+    t.sign_in_tokens().await;
+    let first = t.get("/tokens", LAN).await;
+    let first_csrf = csrf_of(&first.body, "/tokens/revoke-all");
+    t.sign_in_tokens().await;
+    // Another session's field, or one bound to none, is refused.
+    for csrf in [first_csrf, t.auth.csrf("revoke-all")] {
+        let r = t.post_form("/tokens/revoke-all", form(&[("csrf", &csrf)]), LAN).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(t.grant_count(), 1);
+    // The LAN check still applies with a live session.
+    assert_eq!(t.get("/tokens", PUBLIC).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(t.get("/tokens", "10.20.20.1:1").await.status, StatusCode::FORBIDDEN);
+}
+
+/// A section that lists three items (one with markup in it, one blocked)
+/// and records what it was asked to do, and for whom.
+#[derive(Default)]
+struct FakeSection {
+    acts: std::sync::Mutex<Vec<(String, String, String)>>,
+    hang: bool,
+    /// Answer as a vault that refuses the login: in views, or in actions.
+    reject_view: AtomicBool,
+    reject_act: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl TokensSection for FakeSection {
+    fn title(&self) -> String {
+        "Old notes <b>".into()
+    }
+
+    async fn view(&self, creds: &VaultCredentials) -> SectionView {
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+        if self.reject_view.load(Ordering::SeqCst) {
+            return SectionView { login_rejected: true, ..Default::default() };
+        }
+        let item = |id: &str, blocked: Option<&str>| SectionItem {
+            id: id.into(),
+            cells: vec![id.into(), "10".into()],
+            blocked: blocked.map(Into::into),
+        };
+        SectionView {
+            status: vec![format!("2 notes for {}", creds.username), "Second <p>".into()],
+            columns: vec!["Path".into(), "Size".into()],
+            items: vec![item("a/<script>.md", None), item("b.md", None), item("c.md", Some("resolve <it> first"))],
+            item_actions: vec![ItemAction { name: "fix\"".into(), label: "Fix <it>".into() }],
+            actions: vec![
+                SectionAction {
+                    name: "fix\"".into(),
+                    label: "Fix all".into(),
+                    confirm: Some("Fix <2> notes".into()),
+                    carries: Some("a\"<1> b".into()),
+                },
+                SectionAction { name: "load".into(), label: "Load".into(), confirm: None, carries: None },
+            ],
+            login_rejected: false,
+        }
+    }
+
+    async fn act(&self, creds: &VaultCredentials, action: &str, target: Target<'_>) -> ActResult {
+        self.acts.lock().unwrap().push((creds.username.clone(), action.into(), format!("{target:?}")));
+        let items = match target {
+            Target::Item(i) => vec![i.to_string()],
+            Target::Section { .. } => vec!["a/<script>.md".into(), "b.md".into()],
+        };
+        ActResult {
+            outcomes: items.into_iter().map(|i| ItemOutcome { ok: i == "b.md", text: format!("done <{action}>"), item: i }).collect(),
+            login_rejected: self.reject_act.load(Ordering::SeqCst),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_server_section_is_rendered_escaped_and_dispatches_actions() {
+    let section = Arc::new(FakeSection::default());
+    let t = setup_cfg(|c| c.tokens_section = Some(section.clone())).await;
+    t.sign_in_tokens().await;
+    let page = t.get("/tokens", LAN).await;
+    assert!(page.body.contains("<h2>Old notes &lt;b&gt;</h2>"), "{}", page.body);
+    assert!(page.body.contains("<p>2 notes for alice</p><p>Second &lt;p&gt;</p>"));
+    assert!(page.body.contains("<td>a/&lt;script&gt;.md</td>") && !page.body.contains("<script>"));
+    assert!(page.body.contains("value=\"a/&lt;script&gt;.md\"") && page.body.contains("value=\"fix&quot;\""));
+    // The blocked item has its text and no button.
+    assert_eq!(page.body.matches(">Fix &lt;it&gt;</button>").count(), 2);
+    assert!(page.body.contains("<td>resolve &lt;it&gt; first</td>") && !page.body.contains("value=\"c.md\""));
+    assert!(page.body.contains("name=\"confirm\" value=\"1\" required> Fix &lt;2&gt; notes</label><button type=\"submit\">Fix all</button>"));
+    assert_eq!(page.body.matches("name=\"confirm\"").count(), 1);
+    assert!(page.body.contains(">Load</button>"));
+    // What the action carries goes back in the form, escaped, once.
+    assert_eq!(page.body.matches("<input type=\"hidden\" name=\"carried\" value=\"a&quot;&lt;1&gt; b\">").count(), 1);
+
+    let csrf = csrf_of(&page.body, "/tokens/section");
+    let r = t.post_form("/tokens/section", form(&[("csrf", &csrf), ("action", "fix\""), ("item", "a/<script>.md")]), LAN).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.headers[header::LOCATION], "/tokens");
+    let page = t.get("/tokens", LAN).await;
+    assert!(page.body.contains("<li class=\"error\">a/&lt;script&gt;.md: done &lt;fix&quot;&gt;</li>"), "{}", page.body);
+    // Shown once.
+    assert!(!t.get("/tokens", LAN).await.body.contains("done &lt;"));
+
+    // A carried set bigger than other forms may be.
+    let big = "ab ".repeat(MAX_FORM_BODY / 2);
+    for (all, confirm, carried) in [("1", Some("1"), Some(big.as_str())), ("1", None, None)] {
+        let mut f = vec![("csrf", csrf.as_str()), ("action", "fix\""), ("all", all)];
+        f.extend(confirm.map(|c| ("confirm", c)));
+        f.extend(carried.map(|c| ("carried", c)));
+        let r = t.post_form("/tokens/section", form(&f), LAN).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
+    }
+    // The section keeps the LAN check.
+    let r = t.post_form("/tokens/section", form(&[("csrf", &csrf), ("action", "fix"), ("all", "1")]), PUBLIC).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // The carried set has its own limit.
+    let huge = "a".repeat(MAX_CARRIED_LEN + MAX_FORM_BODY);
+    let r = t.post_form("/tokens/section", form(&[("csrf", &csrf), ("action", "fix"), ("all", "1"), ("carried", &huge)]), LAN).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    // Other forms keep the smaller limit.
+    let r = t.post_form("/tokens/static", form(&[("csrf", &csrf), ("label", &big)]), LAN).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let page = t.get("/tokens", LAN).await;
+    assert!(page.body.contains("<li>b.md: done &lt;fix&quot;&gt;</li>"), "{}", page.body);
+    assert_eq!(
+        *section.acts.lock().unwrap(),
+        [
+            ("alice".to_string(), "fix\"".to_string(), "Item(\"a/<script>.md\")".to_string()),
+            ("alice".to_string(), "fix\"".to_string(), format!("Section {{ confirmed: true, carried: Some({big:?}) }}")),
+            ("alice".to_string(), "fix\"".to_string(), "Section { confirmed: false, carried: None }".to_string()),
+        ]
+    );
+    // Neither or both of item and all, a confirmation on an item or of
+    // another value, or no action: refused, nothing run.
+    for body in [
+        form(&[("csrf", &csrf), ("action", "fix")]),
+        form(&[("csrf", &csrf), ("action", "fix"), ("item", "b.md"), ("all", "1")]),
+        form(&[("csrf", &csrf), ("action", "fix"), ("item", "b.md"), ("confirm", "1")]),
+        form(&[("csrf", &csrf), ("action", "fix"), ("all", "1"), ("confirm", "on")]),
+        form(&[("csrf", &csrf), ("item", "b.md")]),
+        form(&[("csrf", &csrf), ("action", &"f".repeat(65)), ("all", "1")]),
+        form(&[("csrf", &csrf), ("action", "fix"), ("item", &"a".repeat(8193))]),
+        form(&[("csrf", &csrf), ("action", "fix"), ("item", "b.md"), ("carried", "x")]),
+    ] {
+        assert_eq!(t.post_form("/tokens/section", body, LAN).await.status, StatusCode::BAD_REQUEST);
+    }
+    // Without a session, nothing runs.
+    *t.cookie.lock().unwrap() = None;
+    let r = t.post_form("/tokens/section", form(&[("csrf", &csrf), ("action", "fix"), ("all", "1")]), LAN).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(section.acts.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_login_the_vault_refuses_ends_the_session() {
+    let section = Arc::new(FakeSection::default());
+    let t = setup_cfg(|c| c.tokens_section = Some(section.clone())).await;
+    for in_view in [true, false] {
+        t.sign_in_tokens().await;
+        let page = t.get("/tokens", LAN).await;
+        let csrf = csrf_of(&page.body, "/tokens/section");
+        let r = if in_view {
+            section.reject_view.store(true, Ordering::SeqCst);
+            t.get("/tokens", LAN).await
+        } else {
+            section.reject_act.store(true, Ordering::SeqCst);
+            t.post_form("/tokens/section", form(&[("csrf", &csrf), ("action", "load"), ("all", "1")]), LAN).await
+        };
+        section.reject_view.store(false, Ordering::SeqCst);
+        section.reject_act.store(false, Ordering::SeqCst);
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "in view: {in_view}");
+        assert!(r.body.contains("no longer accepts") && r.body.contains("action=\"/tokens/login\""));
+        assert!(r.headers[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+        assert_eq!(t.auth.inner.sessions.lock().unwrap().len(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_section_that_does_not_answer_leaves_the_page_working() {
+    let t = setup_cfg(|c| c.tokens_section = Some(Arc::new(FakeSection { hang: true, ..Default::default() }))).await;
+    t.sign_in_tokens().await;
+    let page = t.get("/tokens", LAN).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("did not answer in time") && page.body.contains("Active tokens"));
+}
+
+#[tokio::test]
+async fn without_a_section_there_is_none() {
+    let t = setup().await;
+    t.sign_in_tokens().await;
+    let page = t.get("/tokens", LAN).await;
+    assert!(!page.body.contains("/tokens/section"));
+    let csrf = t.auth.csrf_for("section", None);
+    let r = t.post_form("/tokens/section", form(&[("csrf", &csrf), ("action", "x"), ("all", "1")]), LAN).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn of_several_session_cookies_the_live_one_counts() {
+    let t = setup().await;
+    t.sign_in_tokens().await;
+    let live = t.cookie.lock().unwrap().take().unwrap();
+    // A cookie set for a parent domain by a sibling site arrives next to ours.
+    for header in [
+        format!("tokens_session=junk; {live}"),
+        format!("{live}; tokens_session={}", "A".repeat(43)),
+    ] {
+        let page = t.send(Request::get("/tokens").header(header::COOKIE, header.clone()).body(Body::empty()).unwrap(), Some(LAN)).await;
+        assert!(page.body.contains("Active tokens"), "{header}");
+    }
+}
+
+#[tokio::test]
+async fn logging_in_again_ends_the_session_the_cookie_named() {
+    let t = setup().await;
+    t.sign_in_tokens().await;
+    let first = t.cookie.lock().unwrap().clone().unwrap();
+    t.sign_in_tokens().await;
+    assert_ne!(t.cookie.lock().unwrap().clone().unwrap(), first);
+    assert_eq!(t.auth.inner.sessions.lock().unwrap().len(), 1);
+    let page = t.send(Request::get("/tokens").header(header::COOKIE, first).body(Body::empty()).unwrap(), Some(LAN)).await;
+    assert!(page.body.contains("action=\"/tokens/login\""));
+}
+
+#[tokio::test]
+async fn tokens_forms_need_exactly_one_origin_in_every_mode() {
+    let t = setup().await;
+    let page = t.get("/tokens", LAN).await;
+    let body = login_form(&page.body);
+    // No Origin and no Sec-Fetch-Site, or two Origins: refused before the
+    // vault is asked.
+    for origins in [&[][..], &["https://obsidian.example", "https://obsidian.example"][..]] {
+        let mut b = Request::post("/tokens/login").header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        for o in origins {
+            b = b.header(header::ORIGIN, *o);
+        }
+        let r = t.send(b.body(Body::from(body.clone())).unwrap(), Some(LAN)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{origins:?}");
+    }
+    assert_eq!(t.fake.calls.load(Ordering::SeqCst), 0);
+    t.sign_in_tokens().await;
+    let page = t.get("/tokens", LAN).await;
+    let mut req = browser_post("/tokens/static", form(&[("csrf", &csrf_of(&page.body, "/tokens/static")), ("label", "x")]));
+    req.headers_mut().remove(header::ORIGIN);
+    req.headers_mut().remove("sec-fetch-site");
+    assert_eq!(t.send(req, Some(LAN)).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(t.grant_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_sessions_are_dropped_without_further_traffic() {
+    let t = setup().await;
+    t.sign_in_tokens().await;
+    assert_eq!(t.auth.inner.sessions.lock().unwrap().len(), 1);
+    t.advance(SESSION_TTL);
+    tokio::time::sleep(SESSION_SWEEP_INTERVAL * 2).await;
+    assert_eq!(t.auth.inner.sessions.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn outcomes_of_several_actions_are_all_shown() {
+    let section = Arc::new(FakeSection::default());
+    let t = setup_cfg(|c| c.tokens_section = Some(section.clone())).await;
+    t.sign_in_tokens().await;
+    let page = t.get("/tokens", LAN).await;
+    let csrf = csrf_of(&page.body, "/tokens/section");
+    for item in ["a/<script>.md", "b.md"] {
+        let r = t.post_form("/tokens/section", form(&[("csrf", &csrf), ("action", "fix\""), ("item", item)]), LAN).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
+    }
+    let page = t.get("/tokens", LAN).await;
+    assert!(page.body.contains("a/&lt;script&gt;.md: done") && page.body.contains("b.md: done"), "{}", page.body);
 }
