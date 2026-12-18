@@ -84,10 +84,10 @@ struct Setup<'a> {
 
 const DIRECT: Setup<'static> = Setup { lan_allow: "127.0.0.0/8", trusted_proxies: "", write_tools: "on" };
 
-fn test_config(setup: &Setup, dir: &std::path::Path) -> Config {
+fn test_config(setup: &Setup, extra: &[(&'static str, &str)], dir: &std::path::Path) -> Config {
     let key = dir.join("key");
     std::fs::write(&key, config::generate_key()).unwrap();
-    let env: HashMap<&str, String> = HashMap::from([
+    let mut env: HashMap<&str, String> = HashMap::from([
         ("PUBLIC_URL", PUBLIC.to_string()),
         ("COUCHDB_URL", "http://127.0.0.1:9".to_string()),
         ("COUCHDB_DATABASE", "vault".to_string()),
@@ -97,6 +97,7 @@ fn test_config(setup: &Setup, dir: &std::path::Path) -> Config {
         ("TRUSTED_PROXIES", setup.trusted_proxies.to_string()),
         ("WRITE_TOOLS", setup.write_tools.to_string()),
     ]);
+    env.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
     Config::from_lookup(|k| env.get(k).cloned()).unwrap()
 }
 
@@ -121,9 +122,14 @@ struct Server {
 }
 
 async fn serve(setup: &Setup<'_>) -> Server {
+    serve_with(setup, &[]).await
+}
+
+/// `serve` with more environment variables.
+async fn serve_with(setup: &Setup<'_>, extra: &[(&'static str, &str)]) -> Server {
     let backend = seeded_backend().await;
     let dir = temp_dir("srv");
-    let config = test_config(setup, &dir);
+    let config = test_config(setup, extra, &dir);
     let holder = Arc::new(VaultHolder::new(MemoryConnector { backend: backend.clone() }));
     let journal = obsidian_mcp::Journal::open(&config.state_dir).unwrap();
     let app = router(&config, Arc::new(FakeVerifier), holder, journal).await.unwrap();
@@ -780,4 +786,118 @@ async fn a_rebuilt_vault_is_reopened_without_a_new_sign_in() {
     let r = s.call(&token, V1, "create", json!({ "path": "After.md", "content": "Written after the rebuild.\n" })).await;
     structured(&r);
     assert_eq!(s.health().await["state"], "ready");
+}
+
+const SIGNIN: &str = "http://signin.test";
+const SIGNIN_HOST: &str = "signin.test";
+
+#[tokio::test]
+async fn sign_in_through_a_separate_signin_origin() {
+    let s = serve_with(&DIRECT, &[("SIGNIN_URL", SIGNIN)]).await;
+    let get = |path: &str, host: &str| s.http.get(s.url(path)).header(HOST, host).send();
+
+    // Metadata stays on the public URL.
+    let j: Value = get("/.well-known/oauth-authorization-server", HOST_NAME).await.unwrap().json().await.unwrap();
+    assert_eq!(j["issuer"], PUBLIC);
+    assert_eq!(j["authorization_endpoint"], "https://obsidian.example/authorize");
+    assert_eq!(j["token_endpoint"], "https://obsidian.example/token");
+
+    // The authorization endpoint the client knows redirects to the sign-in origin.
+    let verifier = format!("verifier-{}", "v".repeat(50));
+    let path = s.authorize_path(&challenge_for(&verifier));
+    let r = get(&path, HOST_NAME).await.unwrap();
+    assert_eq!(r.status(), StatusCode::FOUND);
+    let location = r.headers()[LOCATION].to_str().unwrap().to_string();
+    assert_eq!(location, format!("{SIGNIN}{path}"));
+
+    // Consent on the sign-in host.
+    let signin_path = location.strip_prefix(SIGNIN).unwrap();
+    let page = get(signin_path, SIGNIN_HOST).await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = page.text().await.unwrap();
+    let consent = form(&[
+        ("authreq", &extract(&html, "authreq")),
+        ("csrf", &extract(&html, "csrf")),
+        ("username", USER),
+        ("password", PASSWORD),
+        ("passphrase", PASSPHRASE),
+        ("decision", "approve"),
+    ]);
+    let post = |host: &str, origin: &str| {
+        s.http
+            .post(s.url("/authorize"))
+            .header(HOST, host)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(ORIGIN, origin)
+            .header("sec-fetch-site", "same-origin")
+            .body(consent.clone())
+            .send()
+    };
+    // Posted to the public host, or from the public origin, it is refused.
+    assert_eq!(post(HOST_NAME, SIGNIN).await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(post(SIGNIN_HOST, PUBLIC).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let approve = post(SIGNIN_HOST, SIGNIN).await.unwrap();
+    assert_eq!(approve.status(), StatusCode::SEE_OTHER, "{}", approve.text().await.unwrap());
+    let location = url::Url::parse(approve.headers()[LOCATION].to_str().unwrap()).unwrap();
+    assert!(location.as_str().starts_with(REDIRECT), "{location}");
+    assert_eq!(query_param(&location, "iss").as_deref(), Some(PUBLIC));
+    let code = query_param(&location, "code").unwrap();
+
+    // The sign-in host carries nothing else: no token endpoint, no MCP, no metadata.
+    let exchange = |host: &str| {
+        s.http
+            .post(s.url("/token"))
+            .header(HOST, host)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT),
+                ("client_id", CLIENT),
+                ("code_verifier", &verifier),
+                ("resource", RESOURCE),
+            ]))
+            .send()
+    };
+    assert_eq!(exchange(SIGNIN_HOST).await.unwrap().status(), StatusCode::NOT_FOUND);
+    for path in ["/healthz", "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/mcp", "/mcp"] {
+        assert_eq!(get(path, SIGNIN_HOST).await.unwrap().status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    // Any spelling of the sign-in name counts as the sign-in host.
+    for host in [SIGNIN_HOST, "SIGNIN.test", "signin.test.", "signin.test:080", "signin.test:8790"] {
+        let r = s.http.post(s.url("/mcp")).header(HOST, host).bearer_auth("x").body("{}").send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{host} /mcp");
+        let r = s
+            .http
+            .post(s.url("/token"))
+            .header(HOST, host)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body("grant_type=refresh_token&refresh_token=x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{host} /token");
+        assert_eq!(get("/healthz", host).await.unwrap().status(), StatusCode::NOT_FOUND, "{host} /healthz");
+    }
+    // Health answers on the public name and on the listen address, which is
+    // what deploy probes; nothing else answers on an address.
+    assert_eq!(get("/healthz", HOST_NAME).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(s.http.get(s.url("/healthz")).send().await.unwrap().status(), StatusCode::OK);
+    let r = s.http.post(s.url("/mcp")).bearer_auth("x").body("{}").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = s.http.post(s.url("/token")).body("grant_type=refresh_token").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // The code works on the public token endpoint, and the token on /mcp.
+    let token = exchange(HOST_NAME).await.unwrap();
+    assert_eq!(token.status(), StatusCode::OK);
+    let body: Value = token.json().await.unwrap();
+    let access = body["access_token"].as_str().unwrap();
+    s.call(access, V1, "guide", json!({})).await;
+
+    // The token page redirects the same way.
+    let r = get("/tokens", HOST_NAME).await.unwrap();
+    assert_eq!(r.status(), StatusCode::FOUND);
+    assert_eq!(r.headers()[LOCATION], "http://signin.test/tokens");
+    assert_eq!(get("/tokens", SIGNIN_HOST).await.unwrap().status(), StatusCode::OK);
 }

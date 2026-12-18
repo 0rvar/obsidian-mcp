@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::{
     body::Body,
     extract::{ConnectInfo, Extension},
-    http::{header, HeaderMap, Request, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     routing::post,
     Router,
 };
@@ -1328,4 +1328,417 @@ async fn malformed_codes_and_large_bodies_are_refused_early() {
     }
     // The real code still works.
     assert_eq!(t.exchange(&code, &verifier).await.status, StatusCode::OK);
+}
+
+const SIGNIN: &str = "http://obsidian.server.home";
+const SIGNIN_HOST: &str = "obsidian.server.home";
+const PUBLIC_HOST: &str = "obsidian.example";
+/// Other spellings of the sign-in host name, which all count as that host.
+const SIGNIN_SPELLINGS: [&str; 6] = [
+    "obsidian.server.home",
+    "Obsidian.Server.HOME",
+    "obsidian.server.home.",
+    "obsidian.server.home:80",
+    "obsidian.server.home:080",
+    "obsidian.server.home:8790",
+];
+
+/// A server whose sign-in pages live on `SIGNIN`, with the host split over
+/// every route, `/mcp` included.
+async fn setup_split() -> T {
+    let dir = std::env::temp_dir().join(format!("obsidian-auth-test-{}", random_id()));
+    let fake = Arc::new(Fake::default());
+    let mut cfg = config(&dir);
+    cfg.signin_origin = Some(SIGNIN.parse().unwrap());
+    let auth = Auth::new(cfg, fake.clone()).await.unwrap();
+    T { app: auth.split_hosts(app_for(&auth)), auth, fake, dir }
+}
+
+fn on_host(mut req: Request<Body>, host: &str) -> Request<Body> {
+    req.headers_mut().insert(header::HOST, host.parse().unwrap());
+    req
+}
+
+fn signin_post(uri: &str, body: String) -> Request<Body> {
+    let mut req = on_host(browser_post(uri, body), SIGNIN_HOST);
+    req.headers_mut().insert(header::ORIGIN, SIGNIN.parse().unwrap());
+    req
+}
+
+fn approve_form(page: &Resp) -> String {
+    form(&[
+        ("authreq", &extract(&page.body, "authreq")),
+        ("csrf", &extract(&page.body, "csrf")),
+        ("username", "alice"),
+        ("password", PW),
+        ("passphrase", PP),
+        ("decision", "approve"),
+    ])
+}
+
+fn token_request(host: &str) -> Request<Body> {
+    on_host(
+        Request::post("/token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("grant_type=refresh_token&refresh_token=x&client_id=x"))
+            .unwrap(),
+        host,
+    )
+}
+
+fn mcp_request(host: &str) -> Request<Body> {
+    on_host(Request::post("/mcp").header(header::AUTHORIZATION, "Bearer x").body(Body::empty()).unwrap(), host)
+}
+
+/// A request body that records whether anything polled it.
+struct Untouched(Arc<std::sync::atomic::AtomicBool>);
+
+impl http_body::Body for Untouched {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        self.0.store(true, Ordering::SeqCst);
+        std::task::Poll::Ready(Some(Err(std::io::Error::other("body was read"))))
+    }
+}
+
+impl T {
+    async fn get_on(&self, uri: &str, host: &str, peer: &str) -> Resp {
+        self.send(on_host(Request::get(uri).body(Body::empty()).unwrap(), host), Some(peer)).await
+    }
+
+    async fn consent_on_signin_host(&self) -> (Resp, String) {
+        let verifier = format!("{}{}", random_id(), random_id());
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let page = self.get_on(&self.authorize_uri(&challenge, &[]), SIGNIN_HOST, LAN).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        (page, verifier)
+    }
+}
+
+#[tokio::test]
+async fn split_leaves_metadata_on_the_public_url() {
+    let t = setup_split().await;
+    let r = t.get_on("/.well-known/oauth-authorization-server", PUBLIC_HOST, PUBLIC).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let j = r.json();
+    assert_eq!(j["issuer"], "https://obsidian.example");
+    assert_eq!(j["authorization_endpoint"], "https://obsidian.example/authorize");
+    assert_eq!(j["token_endpoint"], "https://obsidian.example/token");
+    let r = t.get_on("/.well-known/oauth-protected-resource/mcp", PUBLIC_HOST, PUBLIC).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["authorization_servers"], json!(["https://obsidian.example"]));
+}
+
+#[tokio::test]
+async fn public_host_redirects_sign_in_pages_to_the_signin_origin() {
+    let t = setup_split().await;
+    let ch = URL_SAFE_NO_PAD.encode(Sha256::digest(b"v"));
+    let auth_uri = t.authorize_uri(&ch, &[]);
+    for uri in [auth_uri.as_str(), "/tokens", "/tokens/static?x=%2F%2Fevil", "/authorize/x?a=b"] {
+        // Before the LAN check: a public client is redirected, not refused.
+        // An unknown host is redirected the same way, never to itself.
+        for (host, peer) in [(PUBLIC_HOST, PUBLIC), ("obsidian.example.:443", PUBLIC), ("evil.example", LAN)] {
+            let r = t.get_on(uri, host, peer).await;
+            assert_eq!(r.status, StatusCode::FOUND, "{uri} {host}");
+            assert_eq!(r.headers[header::LOCATION], format!("{SIGNIN}{uri}").as_str(), "{uri} {host}");
+            assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
+        }
+        let head = t.send(on_host(Request::head(uri).body(Body::empty()).unwrap(), PUBLIC_HOST), Some(PUBLIC)).await;
+        assert_eq!(head.status, StatusCode::FOUND, "HEAD {uri}");
+    }
+    // Paths that merely start with the same letters are not sign-in pages.
+    for uri in ["/authorizex", "/tokensx"] {
+        let r = t.get_on(uri, PUBLIC_HOST, PUBLIC).await;
+        assert_ne!(r.status, StatusCode::FOUND, "{uri}");
+        assert!(!r.headers.contains_key(header::LOCATION), "{uri}");
+    }
+    // An over-long query is refused rather than copied into a header.
+    let long = format!("/authorize?state={}", "s".repeat(MAX_SIGNIN_REDIRECT_LEN));
+    assert_eq!(t.get_on(&long, PUBLIC_HOST, PUBLIC).await.status, StatusCode::URI_TOO_LONG);
+}
+
+#[tokio::test]
+async fn public_host_refuses_sign_in_forms() {
+    let t = setup_split().await;
+    let (page, _) = t.consent_on_signin_host().await;
+    let consent = approve_form(&page);
+    // Each of these would be processed, or answer 404, without the split.
+    for uri in ["/authorize", "/authorize/x", "/tokens/static", "/tokens/revoke", "/tokens/revoke-all"] {
+        // Sent from the public origin, and from the sign-in origin to the
+        // wrong host: both are refused.
+        for origin in ["https://obsidian.example", SIGNIN] {
+            for host in [PUBLIC_HOST, "evil.example"] {
+                let mut req = on_host(browser_post(uri, consent.clone()), host);
+                req.headers_mut().insert(header::ORIGIN, origin.parse().unwrap());
+                let r = t.send(req, Some(LAN)).await;
+                assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{uri} {origin} {host}");
+                assert_eq!(r.headers[header::ALLOW], "GET, HEAD");
+            }
+        }
+    }
+    assert_eq!(t.fake.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(t.grant_count(), 0);
+
+    // The refusal never reads the body.
+    let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let req = Request::post("/authorize")
+        .header(header::HOST, PUBLIC_HOST)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ORIGIN, SIGNIN)
+        .body(Body::new(Untouched(polled.clone())))
+        .unwrap();
+    let r = t.send(req, Some(LAN)).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(!polled.load(Ordering::SeqCst), "the refused form's body was read");
+}
+
+#[tokio::test]
+async fn sign_in_on_the_signin_host_gives_a_code_the_public_token_endpoint_accepts() {
+    let t = setup_split().await;
+    let (page, verifier) = t.consent_on_signin_host().await;
+    assert!(page.body.contains("action=\"/authorize\""));
+    let r = t.send(signin_post("/authorize", approve_form(&page)), Some(LAN)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let loc = r.location();
+    assert_eq!(format!("{}://{}{}", loc.scheme(), loc.host_str().unwrap(), loc.path()), REDIRECT);
+    assert_eq!(query_param(&loc, "iss").as_deref(), Some("https://obsidian.example"));
+    let code = query_param(&loc, "code").unwrap();
+
+    let req = on_host(
+        Request::post("/token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT),
+                ("client_id", CLIENT),
+                ("code_verifier", &verifier),
+                ("resource", RESOURCE),
+            ])))
+            .unwrap(),
+        PUBLIC_HOST,
+    );
+    let r = t.send(req, Some(PUBLIC)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let access = r.json()["access_token"].as_str().unwrap().to_string();
+    let req = on_host(
+        Request::post("/mcp").header(header::AUTHORIZATION, format!("Bearer {access}")).body(Body::empty()).unwrap(),
+        PUBLIC_HOST,
+    );
+    assert_eq!(t.send(req, Some(PUBLIC)).await.status, StatusCode::OK);
+
+    // The token page works on the sign-in host, with its own origin.
+    let list = t.get_on("/tokens", SIGNIN_HOST, LAN).await;
+    assert_eq!(list.status, StatusCode::OK);
+    let r = t.send(signin_post("/tokens/revoke-all", form(&[("csrf", &revoke_all_csrf(&list.body))])), Some(LAN)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.headers[header::LOCATION], "/tokens");
+    assert_eq!(t.grant_count(), 0);
+}
+
+#[tokio::test]
+async fn signin_forms_need_exactly_the_signin_origin() {
+    let t = setup_split().await;
+    let (page, _) = t.consent_on_signin_host().await;
+    let body = approve_form(&page);
+    // The public origin, no Origin at all, or two of them.
+    let wrong: [&[&str]; 4] = [&["https://obsidian.example"], &[], &[SIGNIN, SIGNIN], &[SIGNIN, "https://obsidian.example"]];
+    for origins in wrong {
+        for site in [None, Some("same-origin")] {
+            let mut b = Request::post("/authorize")
+                .header(header::HOST, SIGNIN_HOST)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            for o in origins {
+                b = b.header(header::ORIGIN, *o);
+            }
+            if let Some(s) = site {
+                b = b.header("sec-fetch-site", s);
+            }
+            let r = t.send(b.body(Body::from(body.clone())).unwrap(), Some(LAN)).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{origins:?} {site:?}");
+        }
+    }
+    let list = t.get_on("/tokens", SIGNIN_HOST, LAN).await;
+    let mint = list.body.find("/tokens/static").unwrap();
+    let mint_body = form(&[
+        ("csrf", &extract(&list.body[mint..], "csrf")),
+        ("label", "cli"),
+        ("username", "alice"),
+        ("password", PW),
+        ("passphrase", PP),
+    ]);
+    let r = t.send(on_host(browser_post("/tokens/static", mint_body.clone()), SIGNIN_HOST), Some(LAN)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let mut no_origin = on_host(browser_post("/tokens/static", mint_body.clone()), SIGNIN_HOST);
+    no_origin.headers_mut().remove(header::ORIGIN);
+    no_origin.headers_mut().remove("sec-fetch-site");
+    assert_eq!(t.send(no_origin, Some(LAN)).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(t.fake.calls.load(Ordering::SeqCst), 0);
+
+    // The same forms with the sign-in origin, as a browser on the plain-HTTP
+    // page sends them (no Sec-Fetch-Site there).
+    let mut ok = signin_post("/tokens/static", mint_body);
+    ok.headers_mut().remove("sec-fetch-site");
+    let r = t.send(ok, Some(LAN)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let mut ok = signin_post("/authorize", body);
+    ok.headers_mut().remove("sec-fetch-site");
+    assert_eq!(t.send(ok, Some(LAN)).await.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn signin_host_serves_only_the_sign_in_pages() {
+    let t = setup_split().await;
+    for host in SIGNIN_SPELLINGS {
+        for uri in [
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/",
+        ] {
+            assert_eq!(t.get_on(uri, host, LAN).await.status, StatusCode::NOT_FOUND, "{host} {uri}");
+        }
+        assert_eq!(t.send(token_request(host), Some(LAN)).await.status, StatusCode::NOT_FOUND, "{host} /token");
+        assert_eq!(t.send(mcp_request(host), Some(LAN)).await.status, StatusCode::NOT_FOUND, "{host} /mcp");
+        assert_eq!(t.get_on("/tokens", host, LAN).await.status, StatusCode::OK, "{host}");
+    }
+    let head = t.send(on_host(Request::head("/tokens").body(Body::empty()).unwrap(), SIGNIN_HOST), Some(LAN)).await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert!(head.body.is_empty());
+    // The sign-in pages keep their LAN check.
+    assert_eq!(t.get_on("/tokens", SIGNIN_HOST, PUBLIC).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(t.get_on("/tokens", SIGNIN_HOST, "10.20.20.1:1").await.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn hosts_other_than_public_and_signin_get_no_api() {
+    let t = setup_split().await;
+    for host in ["evil.example", "127.0.0.1:8790", "[::1]:8790", "obsidian.example.evil"] {
+        assert_eq!(t.send(token_request(host), Some(LAN)).await.status, StatusCode::NOT_FOUND, "{host} /token");
+        assert_eq!(t.send(mcp_request(host), Some(LAN)).await.status, StatusCode::NOT_FOUND, "{host} /mcp");
+        let r = t.get_on("/.well-known/oauth-authorization-server", host, LAN).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{host}");
+    }
+    // The public name in any spelling keeps the API.
+    for host in ["obsidian.example", "OBSIDIAN.example.", "obsidian.example:443", "obsidian.example:8790"] {
+        let r = t.send(token_request(host), Some(PUBLIC)).await;
+        assert!(r.json()["error"].is_string(), "{host} /token: {} {}", r.status, r.body);
+        assert_eq!(t.send(mcp_request(host), Some(PUBLIC)).await.status, StatusCode::UNAUTHORIZED, "{host} /mcp");
+    }
+}
+
+#[tokio::test]
+async fn unclear_hosts_are_refused() {
+    let t = setup_split().await;
+    let bad_hosts: [&[u8]; 9] = [
+        b"",
+        b"obsidian.server.home:",
+        b"obsidian.server.home:x",
+        b"obsidian.server.home:99999",
+        b"alice@obsidian.server.home",
+        b"obsidian.server.home\xff",
+        b"[::1",
+        b"a:b:c",
+        b"obsidian server",
+    ];
+    for host in bad_hosts {
+        for uri in ["/tokens", "/token"] {
+            let mut req = Request::get(uri).body(Body::empty()).unwrap();
+            req.headers_mut().insert(header::HOST, HeaderValue::from_bytes(host).unwrap());
+            assert_eq!(t.send(req, Some(LAN)).await.status, StatusCode::BAD_REQUEST, "{host:?} {uri}");
+        }
+    }
+    // No Host at all.
+    let r = t.send(Request::get("/tokens").body(Body::empty()).unwrap(), Some(LAN)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Two Host headers, in either order.
+    for (a, b) in [(PUBLIC_HOST, SIGNIN_HOST), (SIGNIN_HOST, PUBLIC_HOST), (SIGNIN_HOST, SIGNIN_HOST)] {
+        let req = Request::post("/token").header(header::HOST, a).header(header::HOST, b).body(Body::empty()).unwrap();
+        assert_eq!(t.send(req, Some(LAN)).await.status, StatusCode::BAD_REQUEST, "{a} {b}");
+    }
+    // An absolute-form target whose host differs from Host.
+    for (target, host) in [
+        ("http://obsidian.server.home/token", PUBLIC_HOST),
+        ("https://obsidian.example/tokens", SIGNIN_HOST),
+        ("http://alice@obsidian.server.home/tokens", SIGNIN_HOST),
+    ] {
+        let req = on_host(Request::get(target).body(Body::empty()).unwrap(), host);
+        assert_eq!(t.send(req, Some(LAN)).await.status, StatusCode::BAD_REQUEST, "{target} {host}");
+    }
+    // An absolute-form target alone, or agreeing with Host, decides as Host does.
+    let r = t.send(Request::get("http://obsidian.server.home/tokens").body(Body::empty()).unwrap(), Some(LAN)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let req = on_host(Request::get("http://obsidian.server.home:80/token").body(Body::empty()).unwrap(), SIGNIN_HOST);
+    assert_eq!(t.send(req, Some(LAN)).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn signin_origin_must_not_share_the_public_host() {
+    let dir = std::env::temp_dir().join(format!("obsidian-auth-test-{}", random_id()));
+    for bad in [
+        "http://obsidian.example",
+        "http://OBSIDIAN.example.",
+        "https://obsidian.example:8443",
+        "http://obsidian.server.home/path",
+        "http://obsidian.server.home:0",
+    ] {
+        let mut cfg = config(&dir);
+        cfg.signin_origin = Some(bad.parse().unwrap());
+        assert!(matches!(Auth::new(cfg, Arc::new(Fake::default())).await, Err(Error::Config(_))), "{bad}");
+    }
+
+    // The issuer's own origin means no split at all: the pages are served on
+    // any host, a POST on them is processed, and nothing needs a Host.
+    let mut cfg = config(&dir);
+    cfg.signin_origin = Some("https://obsidian.example".parse().unwrap());
+    let auth = Auth::new(cfg, Arc::new(Fake::default())).await.unwrap();
+    assert!(auth.inner.signin.is_none());
+    let app = auth.split_hosts(auth.router());
+    for host in [Some(PUBLIC_HOST), Some(SIGNIN_HOST), None] {
+        let mut req = Request::get("/tokens").body(Body::empty()).unwrap();
+        if let Some(h) = host {
+            req = on_host(req, h);
+        }
+        assert_eq!(send_to(app.clone(), req, Some(LAN)).await.status, StatusCode::OK, "{host:?}");
+        let mut req = token_request(SIGNIN_HOST);
+        if host.is_none() {
+            req.headers_mut().remove(header::HOST);
+        }
+        let r = send_to(app.clone(), req, Some(LAN)).await;
+        assert!(r.json()["error"].is_string(), "{host:?} /token: {} {}", r.status, r.body);
+    }
+    let list = send_to(app.clone(), Request::get("/tokens").body(Body::empty()).unwrap(), Some(LAN)).await;
+    let mint = list.body.find("/tokens/static").unwrap();
+    let body = form(&[
+        ("csrf", &extract(&list.body[mint..], "csrf")),
+        ("label", "cli"),
+        ("username", "alice"),
+        ("password", PW),
+        ("passphrase", PP),
+    ]);
+    let r = send_to(app, browser_post("/tokens/static", body), Some(LAN)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn form_origins_follow_the_signin_origin() {
+    // Form origins set before or after the sign-in origin don't widen what
+    // the sign-in forms accept.
+    let dir = std::env::temp_dir().join(format!("obsidian-auth-test-{}", random_id()));
+    let mut cfg = config(&dir);
+    cfg.signin_origin = Some(SIGNIN.parse().unwrap());
+    cfg.form_origins = vec!["https://obsidian.example".into(), "https://other.example".into()];
+    let auth = Auth::new(cfg, Arc::new(Fake::default())).await.unwrap();
+    assert_eq!(auth.inner.form_origins, [SIGNIN]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn revoke_all_csrf(tokens_page: &str) -> String {
+    let start = tokens_page.find("/tokens/revoke-all").unwrap();
+    extract(&tokens_page[start..], "csrf")
 }

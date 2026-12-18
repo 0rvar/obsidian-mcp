@@ -36,8 +36,20 @@ pub(crate) fn param<'a>(p: &'a Params, k: &str) -> Option<&'a str> {
     p.get(k).map(|v| v.as_str()).filter(|v| !v.is_empty())
 }
 
-/// Refuses a form post a browser marks as coming from another site.
+/// Refuses a form post a browser marks as coming from another site. With a
+/// separate sign-in origin, the post must carry exactly one `Origin`, equal
+/// to it: browsers send no `Sec-Fetch-Site` to a plain-HTTP origin, so the
+/// `Origin` header is the only browser-side check there.
 pub(crate) fn same_origin_post(auth: &Auth, headers: &HeaderMap) -> bool {
+    if let Some(signin) = &auth.inner.signin {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let (Some(origin), None) = (origins.next(), origins.next()) else {
+            return false;
+        };
+        if origin.as_bytes() != signin.origin.as_bytes() {
+            return false;
+        }
+    }
     if let Some(site) = headers.get("sec-fetch-site") {
         if !matches!(site.as_bytes(), b"same-origin" | b"none") {
             return false;

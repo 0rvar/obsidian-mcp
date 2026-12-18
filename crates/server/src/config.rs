@@ -18,6 +18,9 @@ pub struct Config {
     pub public_url: Url,
     /// `<public_url>/mcp`, the protected resource.
     pub resource: Url,
+    /// Where the sign-in pages are served, when that is not `public_url`
+    /// (`SIGNIN_URL`). The public URL then only redirects to them.
+    pub signin_url: Option<Url>,
     pub listen_addr: SocketAddr,
     pub couchdb_url: String,
     pub couchdb_database: String,
@@ -35,6 +38,7 @@ impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
             .field("public_url", &self.public_url.as_str())
+            .field("signin_url", &self.signin_url.as_ref().map(Url::as_str))
             .field("listen_addr", &self.listen_addr)
             .field("couchdb_url", &self.couchdb_url)
             .field("couchdb_database", &self.couchdb_database)
@@ -67,12 +71,29 @@ impl std::error::Error for ConfigError {}
 
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_vars(|k| match std::env::var(k) {
+            Ok(v) => Ok(Some(v)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(format!("{k} is not valid UTF-8")),
+        })
     }
 
     /// Reads the configuration through `get`, which returns a variable's
     /// value when it is set.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        Self::from_vars(|k| Ok(get(k)))
+    }
+
+    /// Like [`Config::from_lookup`], where `vars` can also report a variable
+    /// that is set but can't be read.
+    fn from_vars(vars: impl Fn(&str) -> Result<Option<String>, String>) -> Result<Self, ConfigError> {
+        let unreadable = std::cell::RefCell::new(Vec::new());
+        let get = |k: &str| {
+            vars(k).unwrap_or_else(|e| {
+                unreadable.borrow_mut().push(e);
+                None
+            })
+        };
         let mut errors = Vec::new();
         let mut required = |name: &str| -> Option<String> {
             match get(name) {
@@ -90,7 +111,22 @@ impl Config {
         let key_file = required("SERVER_KEY_FILE");
         let lan_allow = required("LAN_ALLOW");
 
-        let public_url = public_url.and_then(|v| parse_public_url(&v).map_err(|e| errors.push(e)).ok());
+        let public_url = public_url.and_then(|v| parse_origin("PUBLIC_URL", &v).map_err(|e| errors.push(e)).ok());
+        // Unset, empty or the public URL itself: the sign-in pages stay on
+        // the public URL.
+        let signin_url = get("SIGNIN_URL")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .and_then(|v| parse_origin("SIGNIN_URL", &v).map_err(|e| errors.push(e)).ok())
+            .filter(|u| public_url.as_ref().is_none_or(|p| p.origin() != u.origin()));
+        if let (Some(s), Some(p)) = (&signin_url, &public_url) {
+            if host_name(s) == host_name(p) {
+                errors.push(format!(
+                    "SIGNIN_URL must have a host name other than PUBLIC_URL's; the two are told apart by the Host header: {:?}",
+                    s.as_str()
+                ));
+            }
+        }
         let resource = public_url.as_ref().map(|u| {
             let mut r = u.clone();
             r.set_path("/mcp");
@@ -151,6 +187,7 @@ impl Config {
             }
         };
 
+        errors.extend(unreadable.take());
         match (
             public_url,
             resource,
@@ -177,6 +214,7 @@ impl Config {
             ) if errors.is_empty() => Ok(Self {
                 public_url,
                 resource,
+                signin_url,
                 listen_addr,
                 couchdb_url,
                 couchdb_database,
@@ -207,6 +245,7 @@ impl Config {
         cfg.lan_allow = self.lan_allow.clone();
         cfg.lan_deny = self.lan_deny.clone();
         cfg.trusted_proxies = self.trusted_proxies.clone();
+        cfg.signin_origin = self.signin_url.clone();
         cfg
     }
 
@@ -215,15 +254,27 @@ impl Config {
     }
 }
 
-fn parse_public_url(v: &str) -> Result<Url, String> {
-    let u = Url::parse(v).map_err(|e| format!("PUBLIC_URL is not a URL ({e}): {v:?}"))?;
+/// An http(s) origin without path, query or user, for the variable `name`.
+/// Error messages quote the value only when it can't hold user info.
+fn parse_origin(name: &str, v: &str) -> Result<Url, String> {
+    let shown = if v.contains('@') { "(value not shown: it contains '@')".to_string() } else { format!("{v:?}") };
+    let u = Url::parse(v).map_err(|e| format!("{name} is not a URL ({e}): {shown}"))?;
     if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
-        return Err(format!("PUBLIC_URL must be an http(s) origin: {v:?}"));
+        return Err(format!("{name} must be an http(s) origin: {shown}"));
     }
     if u.path() != "/" || u.query().is_some() || u.fragment().is_some() || !u.username().is_empty() || u.password().is_some() {
-        return Err(format!("PUBLIC_URL must be an origin without path, query or user, like https://obsidian.example.org: {v:?}"));
+        return Err(format!("{name} must be an origin without path, query or user, like https://obsidian.example.org: {shown}"));
+    }
+    if u.port() == Some(0) {
+        return Err(format!("{name} must not use port 0: {shown}"));
     }
     Ok(u)
+}
+
+/// The host name as requests are matched on it: lowercase (as `Url` keeps
+/// it) and without one trailing dot.
+fn host_name(u: &Url) -> Option<&str> {
+    u.host_str().map(|h| h.strip_suffix('.').unwrap_or(h))
 }
 
 /// The CouchDB server URL. Credentials never belong here: they come from the
@@ -324,6 +375,62 @@ mod tests {
         let a = c.auth_config();
         assert_eq!(a.lan_deny, c.lan_deny);
         assert!(a.trusted_proxies.is_empty());
+        assert!(c.signin_url.is_none() && a.signin_origin.is_none());
+        assert_eq!(a.form_origins, ["https://obsidian.example.org"]);
+    }
+
+    #[test]
+    fn signin_url_moves_the_sign_in_pages() {
+        let key = key_file(&generate_key());
+        let mut pairs = complete(&key);
+        pairs.push(("SIGNIN_URL", "http://obsidian.server.home".into()));
+        let c = parse(&pairs).unwrap();
+        assert_eq!(c.signin_url.as_ref().map(Url::as_str), Some("http://obsidian.server.home/"));
+        let a = c.auth_config();
+        assert_eq!(a.issuer.as_str(), "https://obsidian.example.org/");
+        assert_eq!(a.signin_origin.as_ref().map(Url::as_str), Some("http://obsidian.server.home/"));
+
+        // The public URL itself, or an empty value, is the same as unset.
+        for same in ["https://obsidian.example.org", "https://obsidian.example.org/", " "] {
+            let mut pairs = complete(&key);
+            pairs.push(("SIGNIN_URL", same.into()));
+            let c = parse(&pairs).unwrap();
+            assert!(c.signin_url.is_none(), "{same:?}");
+            assert!(c.auth_config().signin_origin.is_none(), "{same:?}");
+        }
+    }
+
+    #[test]
+    fn a_signin_url_that_is_not_utf8_is_an_error() {
+        let key = key_file(&generate_key());
+        let pairs = complete(&key);
+        let err = Config::from_vars(|k| match k {
+            "SIGNIN_URL" => Err("SIGNIN_URL is not valid UTF-8".into()),
+            _ => Ok(pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("SIGNIN_URL is not valid UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn rejected_urls_never_show_user_info() {
+        let key = key_file(&generate_key());
+        for name in ["PUBLIC_URL", "SIGNIN_URL"] {
+            for value in [
+                "http://alice:hunter2@obsidian.home",
+                "http://alice:hunter2@obsidian.home/path",
+                "http://alice:hunter2@not a host",
+                "ftp://alice:hunter2@obsidian.home",
+            ] {
+                let mut pairs = complete(&key);
+                pairs.retain(|(k, _)| *k != name);
+                pairs.push((name, value.into()));
+                let err = parse(&pairs).unwrap_err().to_string();
+                assert!(err.contains(name), "{name}={value}: {err}");
+                assert!(!err.contains("hunter2") && !err.contains("alice"), "{name}={value}: {err}");
+            }
+        }
     }
 
     #[test]
@@ -341,6 +448,15 @@ mod tests {
             ("PUBLIC_URL", "https://obsidian.example.org/mcp", "origin"),
             ("PUBLIC_URL", "ftp://x", "origin"),
             ("PUBLIC_URL", "nonsense", "not a URL"),
+            ("SIGNIN_URL", "http://obsidian.home/authorize", "SIGNIN_URL must be an origin"),
+            ("SIGNIN_URL", "ftp://obsidian.home", "SIGNIN_URL must be an http(s) origin"),
+            ("SIGNIN_URL", "obsidian.home", "SIGNIN_URL is not a URL"),
+            ("SIGNIN_URL", "http://obsidian.example.org", "host name other than"),
+            ("SIGNIN_URL", "https://OBSIDIAN.example.org:8443", "host name other than"),
+            ("SIGNIN_URL", "http://obsidian.example.org.", "host name other than"),
+            ("SIGNIN_URL", "https://obsidian.example.org.", "host name other than"),
+            ("SIGNIN_URL", "http://obsidian.home:0", "port 0"),
+            ("PUBLIC_URL", "https://obsidian.example.org:0", "port 0"),
             ("COUCHDB_URL", "http://admin:pw@couch:5984", "credentials"),
             ("LAN_ALLOW", "10.0.0.0/33", "not a CIDR"),
             ("LAN_ALLOW", " , ", "at least one"),

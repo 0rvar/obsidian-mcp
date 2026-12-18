@@ -29,7 +29,9 @@ pub use tools::{ObsidianMcp, Shared};
 pub const LEGACY_COUNT_TTL: Duration = Duration::from_secs(60);
 
 /// Every route the server answers: the auth crate's OAuth and LAN pages,
-/// `/mcp` behind a bearer token, and `/healthz`. Anything else is 404.
+/// `/mcp` behind a bearer token, and `/healthz`. Anything else is 404. With
+/// `SIGNIN_URL` set, the sign-in host answers the LAN pages and nothing else
+/// (see `Auth::split_hosts`).
 /// `journal` is the caller's, so it can be drained at shutdown.
 pub async fn router<B: SyncBackend + 'static>(
     config: &Config,
@@ -59,10 +61,11 @@ pub async fn router<B: SyncBackend + 'static>(
     );
 
     let health = Arc::new(Health { shared, legacy: Mutex::new(None) });
-    Ok(auth
+    let app = auth
         .router()
         .merge(Router::new().route_service("/mcp", mcp).route_layer(auth.require_bearer()))
-        .route("/healthz", get(healthz::<B>).with_state(health)))
+        .route("/healthz", get(healthz::<B>).with_state(health));
+    Ok(auth.split_hosts(app))
 }
 
 struct Health<B: SyncBackend + 'static> {

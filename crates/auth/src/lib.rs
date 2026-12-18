@@ -28,6 +28,7 @@ mod lan;
 mod limit;
 mod metadata;
 mod seal;
+mod signin;
 mod state;
 mod token;
 mod tokens_page;
@@ -93,6 +94,13 @@ pub(crate) const MAX_CREDENTIAL_LEN: usize = 1024;
 /// Largest request body any route of [`Auth::router`] reads. The biggest
 /// legitimate one, the consent form, stays under 8 KiB.
 pub(crate) const MAX_FORM_BODY: usize = 16 * 1024;
+/// Longest path and query a sign-in page request on the public host may have
+/// to be redirected to the sign-in origin. The longest /authorize request the
+/// consent page accepts from claude.ai is about 2.7 KiB: `state` and `scope`
+/// at their limits (512 and 256 bytes) tripled by percent-encoding, plus the
+/// fixed client id, redirect URI, resource, 43-byte challenge and the short
+/// parameters. Only parameters the page ignores could make it longer.
+pub(crate) const MAX_SIGNIN_REDIRECT_LEN: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -180,11 +188,21 @@ pub struct AuthConfig {
     /// clients connect directly and the socket peer is the client.
     pub trusted_proxies: Vec<IpNet>,
     /// Origins allowed to submit the LAN pages' forms (an `Origin` header
-    /// outside this list is refused). Defaults to the issuer's origin.
+    /// outside this list is refused). Defaults to the issuer's origin. Not
+    /// used when `signin_origin` names another origin: the forms then need
+    /// exactly one `Origin` header, equal to the sign-in origin.
     pub form_origins: Vec<String>,
     /// Origins allowed on requests through [`Auth::require_bearer`]. A request
     /// without an `Origin` header is always allowed past this check.
     pub bearer_origins: Vec<String>,
+    /// Where the sign-in pages (`/authorize`, `/tokens`) are served, an
+    /// origin such as `http://obsidian.home`. `None`, or the issuer's own
+    /// origin, serves them on the issuer. Otherwise requests are told apart
+    /// by their `Host` header: on the issuer's host the sign-in pages only
+    /// redirect here, and on this host nothing but the sign-in pages exists.
+    /// Its forms are accepted only from this origin, whatever
+    /// `form_origins` holds.
+    pub signin_origin: Option<Url>,
 }
 
 impl std::fmt::Debug for AuthConfig {
@@ -200,6 +218,7 @@ impl std::fmt::Debug for AuthConfig {
             .field("trusted_proxies", &self.trusted_proxies)
             .field("form_origins", &self.form_origins)
             .field("bearer_origins", &self.bearer_origins)
+            .field("signin_origin", &self.signin_origin.as_ref().map(Url::as_str))
             .finish()
     }
 }
@@ -230,6 +249,7 @@ impl AuthConfig {
             trusted_proxies: nets(&["127.0.0.0/8", "::1/128"]),
             form_origins,
             bearer_origins: vec!["https://claude.ai".into(), "https://claude.com".into()],
+            signin_origin: None,
         }
     }
 }
@@ -262,6 +282,8 @@ pub(crate) struct Inner {
     pub lan: lan::LanPolicy,
     pub form_origins: Vec<String>,
     pub bearer_origins: Vec<String>,
+    /// The sign-in origin when it differs from the issuer.
+    pub signin: Option<signin::SigninHost>,
     pub verifier: Arc<dyn CredentialVerifier>,
     pub store: Mutex<Store>,
     pub writer: state::Writer,
@@ -315,6 +337,14 @@ impl Auth {
         if cfg.clients.iter().any(|c| c.redirect_uris.is_empty()) {
             return Err(Error::Config("an allowed client has no redirect URI".into()));
         }
+        let signin = match &cfg.signin_origin {
+            None => None,
+            Some(u) => signin::SigninHost::new(u, &cfg.issuer)?,
+        };
+        let form_origins = match &signin {
+            Some(s) => vec![s.origin.clone()],
+            None => cfg.form_origins,
+        };
         let state_dir = cfg.state_dir.clone();
         let store = tokio::task::spawn_blocking(move || Store::load(&state_dir))
             .await
@@ -331,8 +361,9 @@ impl Auth {
                     deny: cfg.lan_deny,
                     trusted_proxies: cfg.trusted_proxies,
                 },
-                form_origins: cfg.form_origins,
+                form_origins,
                 bearer_origins: cfg.bearer_origins,
+                signin,
                 verifier,
                 store: Mutex::new(store),
                 writer: state::Writer::new(&cfg.state_dir),
@@ -349,7 +380,9 @@ impl Auth {
     }
 
     /// Discovery metadata, `/authorize`, `/token` and `/tokens`. Mount at the
-    /// root of the issuer.
+    /// root of the issuer. With a separate sign-in origin the routes are split
+    /// by host as [`Auth::split_hosts`] describes; routes merged in later need
+    /// `split_hosts` over the whole app to get the same split.
     pub fn router(&self) -> Router {
         let lan_only = Router::new()
             .route("/authorize", get(authorize::get).post(authorize::post))
@@ -368,10 +401,25 @@ impl Auth {
         if prm_path != "/.well-known/oauth-protected-resource" {
             public = public.route(&prm_path, get(metadata::protected_resource));
         }
-        public
+        let app = public
             .merge(lan_only)
             .layer(axum::extract::DefaultBodyLimit::max(MAX_FORM_BODY))
-            .with_state(self.clone())
+            .with_state(self.clone());
+        self.split_hosts(app)
+    }
+
+    /// With a sign-in origin apart from the issuer, splits `app` by the
+    /// request's `Host`. On the sign-in host only the sign-in pages exist,
+    /// and every other route answers 404, so nothing else (tokens above all)
+    /// travels over that name. On any other host a GET or HEAD of a sign-in
+    /// page is redirected to the same path and query on the sign-in origin,
+    /// before the LAN check, and any other method is refused with 405. Without
+    /// a separate sign-in origin `app` is returned unchanged.
+    pub fn split_hosts(&self, app: Router) -> Router {
+        if self.inner.signin.is_none() {
+            return app;
+        }
+        app.layer(axum::middleware::from_fn_with_state(self.clone(), signin::split))
     }
 
     /// Middleware for the MCP route: requires a valid access or static token,
