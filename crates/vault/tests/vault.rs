@@ -1598,3 +1598,27 @@ async fn a_refusal_during_the_first_load_ends_the_wait() {
     );
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+/// A write that may have landed and cannot be read back is unconfirmed,
+/// whatever stopped the read-back: reporting the refusal instead would
+/// tell the caller nothing changed, and an append retried on that would
+/// land twice. The refused credentials are still recorded, so the next
+/// request reports them.
+#[tokio::test]
+async fn a_lost_write_whose_read_back_is_refused_is_unconfirmed() {
+    let b = MemoryBackend::encrypted();
+    let c = outside(&b, Some(PASS)).await;
+    c.put_note("log.md", "first\n").await.unwrap();
+    let v = start(&b, Some(PASS)).await;
+    b.lose_write_responses(1);
+    b.refuse_credentials_after_lost_write();
+    assert_eq!(
+        v.append("log.md", "second", None).await.err(),
+        Some(VaultError::WriteUnconfirmed)
+    );
+    assert_eq!(v.status().state, VaultState::CredentialsRejected);
+    assert_eq!(
+        v.read("log.md", None, None).await.err(),
+        Some(VaultError::CredentialsRejected)
+    );
+}

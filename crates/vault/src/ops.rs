@@ -773,10 +773,17 @@ impl<B: SyncBackend + 'static> Vault<B> {
                 ) {
                     return Err(WriteFailure::Other(error));
                 }
+                // The write may have landed, so whatever stops the read-back,
+                // the outcome is unconfirmed: a refusal here would tell the
+                // caller nothing changed. Refused credentials are recorded so
+                // that the next request reports them; a rebuild seen here was
+                // recorded by `client_refusal`.
                 match self.current(target).await {
                     Ok(Current::Live { hash, .. }) if hash == content_hash(content) => Ok(()),
-                    Err(error @ (VaultError::CredentialsRejected | VaultError::Rebuilt)) => {
-                        Err(WriteFailure::Other(error))
+                    Err(VaultError::CredentialsRejected) => {
+                        tracing::warn!("CouchDB refused the credentials while checking a write; sync stopped");
+                        self.shared.stop(crate::VaultState::CredentialsRejected);
+                        Err(WriteFailure::Other(VaultError::WriteUnconfirmed))
                     }
                     _ => Err(WriteFailure::Other(VaultError::WriteUnconfirmed)),
                 }

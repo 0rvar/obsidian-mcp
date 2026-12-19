@@ -50,6 +50,9 @@ struct State {
     /// Note-document writes still to be stored and then answered with
     /// `Unavailable`, as when a response is lost.
     lose_responses: usize,
+    /// Once a note-document write's response is lost, every later request
+    /// is refused as unauthorized.
+    refuse_after_lost: bool,
     /// The next bulk fetch reads the documents, then waits for
     /// [`MemoryBackend::release_bulk_get`] before answering.
     hold_bulk_get: bool,
@@ -315,6 +318,13 @@ impl MemoryBackend {
     /// `Unavailable`, as if the response were lost.
     pub fn lose_write_responses(&self, n: usize) {
         self.state().lose_responses = n;
+    }
+
+    /// After the next note-document write whose response is lost (see
+    /// [`Self::lose_write_responses`]), refuses every request as
+    /// unauthorized, as when the password changes right after a write.
+    pub fn refuse_credentials_after_lost_write(&self) {
+        self.state().refuse_after_lost = true;
     }
 
     /// Makes the next bulk fetch read its documents and then wait, until
@@ -590,6 +600,10 @@ impl SyncBackend for MemoryBackend {
             let mut lost = !leaf && state.lose_responses > 0;
             if lost {
                 state.lose_responses -= 1;
+                if state.refuse_after_lost {
+                    state.refuse_after_lost = false;
+                    state.unauthorized = true;
+                }
             }
             if leaf && state.lose_chunk_response {
                 state.lose_chunk_response = false;

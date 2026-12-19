@@ -201,6 +201,11 @@ pub(crate) async fn run<B: SyncBackend + 'static>(shared: Arc<Shared<B>>) {
         };
         let result = round.await;
         drop(feed);
+        // A write may have stopped sync while this round ran (refused
+        // credentials, a rebuild); that stop is final.
+        if shared.stopped().is_some() {
+            return;
+        }
         match result {
             Ok((next, undecryptable)) => {
                 since = next;

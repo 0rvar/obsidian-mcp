@@ -367,7 +367,13 @@ impl<B: SyncBackend + 'static> ObsidianMcp<B> {
                         .and_then(|value| {
                             serde_json::to_value(value).map_err(|error| {
                                 tracing::error!(tool, %error, "could not serialise a tool result");
-                                VaultError::Unavailable
+                                // The write itself landed; only its answer
+                                // is lost.
+                                if write.is_some() {
+                                    VaultError::WriteUnconfirmed
+                                } else {
+                                    VaultError::Unavailable
+                                }
                             })
                         })
                         .map_err(|e| settle(e, Some(&vault)));
