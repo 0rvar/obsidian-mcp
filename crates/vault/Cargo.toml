@@ -2,6 +2,7 @@
 name = "obsidian-vault"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 # Exposes `memory::MemoryBackend`, an in-memory `SyncBackend` for tests.

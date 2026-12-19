@@ -2,6 +2,7 @@
 name = "livesync-couchdb"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [dependencies]
 livesync-core = { path = "../livesync-core" }
