@@ -1,20 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds the image on server's buildkitd, pushes it to server's local
+# Builds the image on the server's buildkitd, pushes it to the server's local
 # registry, pulls it there and restarts the service.
+#
+# Where to deploy comes from deploy.env next to this script (not in git):
+#   DEPLOY_HOST     ssh name of the server
+#   DEPLOY_BUILDER  buildx builder that runs on it
+#   DEPLOY_IMAGE    image name as the server's registry knows it
 
 # The pod and its container are both named obsidian-mcp; defined in
-# hosts/server/features/obsidian-mcp.nix in the config repo (the config repo).
+# the config repo.
 SERVICE="podman-obsidian-mcp-obsidian-mcp.service"
 # The host port the unit publishes, for the health check after the restart.
 PORT=8790
 
-HOST="server"
-BUILDER="server-builder"
-IMAGE="localhost:5000/obsidian-mcp:latest"
-
 cd "$(dirname "$0")"
+
+if [[ -f deploy.env ]]; then
+  # shellcheck disable=SC1091
+  source deploy.env
+fi
+HOST="${DEPLOY_HOST:?set DEPLOY_HOST in deploy.env}"
+BUILDER="${DEPLOY_BUILDER:?set DEPLOY_BUILDER in deploy.env}"
+IMAGE="${DEPLOY_IMAGE:?set DEPLOY_IMAGE in deploy.env}"
 
 START_TIME=$SECONDS
 log() {
@@ -25,7 +34,7 @@ log() {
 
 if ! docker buildx inspect "$BUILDER" >/dev/null 2>&1; then
   log "ERROR: buildx builder $BUILDER not found. Create it with:"
-  echo "  docker buildx create --name $BUILDER --driver remote ssh://user@server"
+  echo "  docker buildx create --name $BUILDER --driver remote ssh://<user>@$HOST"
   exit 1
 fi
 
